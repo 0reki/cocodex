@@ -138,13 +138,17 @@ WebSocket 的每一轮 `response.create` 都单独检查、单独结算。上游
 上游服务和模型自身的限制仍由上游决定。
 
 费用按内置价格（美元 / 百万 Token，可用 `OPENAI_MODEL_PRICING_JSON` 按 slug 覆盖）
-计算，`service_tier: "priority"` 对 GPT-6 系列、GPT-5.6 系列、GPT-5.5 按 2.5 倍、
-GPT-5.4 按 2 倍计费。只有 Responses 的标准 Token 计费并计入上游额度；Responses 中
+计算，`service_tier: "priority"`（Fast）对 GPT-6.2 Sol / Astra 按 2 倍，其他
+GPT-6 系列、GPT-5.6 系列、GPT-5.5 按 2.5 倍，GPT-5.4 按 2 倍计费。
+`service_tier: "ultrafast"` 对 GPT-6.2 Sol / Astra 按 6 倍、GPT-6 Astra 按 8 倍，
+其他模型沿用 Fast 倍率。倍率按订阅内额度计算。只有 Responses 的标准 Token 计费并计入上游额度；Responses 中
 图片工具的用量（`image_generation`）只记录不计费，Images、Search 与其他请求只记日志，
 不扣费也不计入额度。
 
 | 计费项 | Input | Cached input | Output |
 | --- | ---: | ---: | ---: |
+| GPT-6.2 Astra | $8 | $0.4 | $40 |
+| GPT-6.2 Sol | $2 | $0.1 | $10 |
 | GPT-6 Astra | $10 | $1 | $50 |
 | GPT-6 Sol | $2 | $0.2 | $10 |
 | GPT-6.1 Terra | $1 | $0.05 | $5 |
@@ -161,7 +165,13 @@ GPT-5.4 按 2 倍计费。只有 Responses 的标准 Token 计费并计入上游
 | GPT-Image-2 image tokens | $8 | $2 | $30 |
 | GPT-Image-2 text tokens | $5 | $1.25 | $10 |
 
-GPT-6.1 Terra 的 Standard 价格按[官方订阅积分价目表](https://learn.chatgpt.com/docs/pricing#token-rates)
+GPT-6.2 的 Standard 价格按[官方订阅积分价目表](https://learn.chatgpt.com/docs/pricing#token-rates)
+（2026-11-18 核对）：每百万 Token 的输入 / 缓存输入 / 输出，Sol 为 50 / 2.5 / 250 credits，
+Astra 为 200 / 10 / 1000 credits，以项目现有的 $0.04 / credit 折算。
+订阅内额度 Fast 为 2 倍、Ultrafast 为 6 倍；购买 credits 的 Ultrafast 限时 3 倍优惠
+不用于本项目的订阅额度计量。模型 slug 为 `gpt-6.2-sol`、`gpt-6.2-astra`，也支持带日期的快照 slug。
+
+GPT-6.1 Terra 的 Standard 价格按同一价目表
 每百万 Token 的输入 25、缓存输入 1.25、输出 125 credits，以项目现有的
 $0.04 / credit 折算；订阅额度 Fast 模式按 2.5 倍计费，缓存写入不单独收费。
 

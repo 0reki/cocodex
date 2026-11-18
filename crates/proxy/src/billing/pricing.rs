@@ -11,6 +11,8 @@ use super::usd::Usd;
 
 fn default_prices() -> Vec<Value> {
     vec![
+        json!({ "slug": "gpt-6.2-astra", "input_price_per_million": "8", "cached_input_price_per_million": "0.4", "output_price_per_million": "40" }),
+        json!({ "slug": "gpt-6.2-sol", "input_price_per_million": "2", "cached_input_price_per_million": "0.1", "output_price_per_million": "10" }),
         json!({ "slug": "gpt-6-astra", "input_price_per_million": "10", "cached_input_price_per_million": "1", "output_price_per_million": "50" }),
         json!({ "slug": "gpt-6-sol", "input_price_per_million": "2", "cached_input_price_per_million": "0.2", "output_price_per_million": "10" }),
         json!({ "slug": "gpt-6.1-sol", "input_price_per_million": "2", "cached_input_price_per_million": "0.1", "output_price_per_million": "10" }),
@@ -235,13 +237,13 @@ impl Pricing {
     }
 }
 
-/// Models that offer the `ultrafast` tier.
+/// Earlier models billed at 8x for the `ultrafast` tier.
 const ULTRAFAST_MODELS: [&str; 1] = ["gpt-6-astra"];
 
 /// Priority ("fast") processing is billed at a model-specific multiple, and
-/// `ultrafast` at 8x on the models that offer it (elsewhere, as fast). Both
-/// follow the rates against included subscription usage (Fast 2.5x,
-/// Ultrafast 8x), not those for purchased credits (2x, 6x).
+/// `ultrafast` at 6x on GPT-6.2 or 8x on earlier supported models (elsewhere,
+/// as fast). Rates follow included subscription usage: GPT-6.2 Fast is 2x,
+/// while earlier GPT-6 models use 2.5x. Purchased-credit promotions do not apply.
 pub fn apply_service_tier(
     cost: Option<Usd>,
     service_tier: Option<&str>,
@@ -255,22 +257,30 @@ pub fn apply_service_tier(
     let model = model
         .map(|m| base_model_id(m.trim()).to_lowercase())
         .unwrap_or_default();
-    let (numerator, denominator) =
-        if tier.as_deref() == Some("ultrafast") && ULTRAFAST_MODELS.contains(&model.as_str()) {
-            (8, 1)
-        } else if model == "gpt-6"
-            || model.starts_with("gpt-6-")
-            || model.starts_with("gpt-6.")
-            || model == "gpt-5.5"
-            || model == "gpt-5.6"
-            || model.starts_with("gpt-5.6-")
-        {
-            (5, 2)
-        } else if model == "gpt-5.4" {
-            (2, 1)
-        } else {
-            (1, 1)
-        };
+    let (numerator, denominator) = if matches!(model.as_str(), "gpt-6.2-astra" | "gpt-6.2-sol") {
+        (
+            if tier.as_deref() == Some("ultrafast") {
+                6
+            } else {
+                2
+            },
+            1,
+        )
+    } else if tier.as_deref() == Some("ultrafast") && ULTRAFAST_MODELS.contains(&model.as_str()) {
+        (8, 1)
+    } else if model == "gpt-6"
+        || model.starts_with("gpt-6-")
+        || model.starts_with("gpt-6.")
+        || model == "gpt-5.5"
+        || model == "gpt-5.6"
+        || model.starts_with("gpt-5.6-")
+    {
+        (5, 2)
+    } else if model == "gpt-5.4" {
+        (2, 1)
+    } else {
+        (1, 1)
+    };
     Some(Usd::divide(cost.0 * numerator, denominator))
 }
 
@@ -306,6 +316,8 @@ mod tests {
         // OpenAI's rate card, in credits per 1M tokens (input, cached input,
         // output); a credit is $0.04.
         let card = [
+            ("gpt-6.2-astra", 200.0, 10.0, 1000.0),
+            ("gpt-6.2-sol", 50.0, 2.5, 250.0),
             ("gpt-6-astra", 250.0, 25.0, 1250.0),
             ("gpt-6.1-sol", 50.0, 2.5, 250.0),
             ("gpt-6.1-terra", 25.0, 1.25, 125.0),
@@ -346,8 +358,7 @@ mod tests {
             );
         }
 
-        // Fast is 2.5x on the GPT-6 family; Ultrafast is 8x on Astra, and a
-        // model without it is billed as Fast.
+        // Earlier GPT-6 models retain their existing Fast and Ultrafast rates.
         let cost = Usd::from_json(&json!("1"));
         let tiered = |tier: &str, slug: &str| {
             apply_service_tier(cost, Some(tier), Some(slug))
@@ -366,6 +377,41 @@ mod tests {
                     .is_some(),
                 "{slug} has no price"
             );
+        }
+    }
+
+    #[test]
+    fn gpt_6_2_subscription_cost_includes_cache_and_service_tier() {
+        let pricing = Pricing::from_env().unwrap();
+        // 1000 uncached input, 1000 cached input, 500 cache-write tokens
+        // (no separate charge), and 500 output tokens.
+        let usage = info(json!({
+            "input_tokens": 2500,
+            "input_tokens_details": { "cached_tokens": 1000, "cache_write_tokens": 500 },
+            "output_tokens": 500
+        }));
+        for (slug, standard, fast, ultrafast) in [
+            ("gpt-6.2-sol", "0.00710000", "0.01420000", "0.04260000"),
+            ("gpt-6.2-astra", "0.02840000", "0.05680000", "0.17040000"),
+        ] {
+            for model in [slug.to_string(), format!("{slug}-2026-11-17")] {
+                let cost = pricing.estimate(Some(&model), &usage);
+                for (tier, expected) in [
+                    (None, standard),
+                    (Some("default"), standard),
+                    (Some("priority"), fast),
+                    (Some("ultrafast"), ultrafast),
+                    (Some(" ULTRAFAST "), ultrafast),
+                ] {
+                    assert_eq!(
+                        apply_service_tier(cost, tier, Some(&model))
+                            .unwrap()
+                            .to_string(),
+                        expected,
+                        "{model} at {tier:?}"
+                    );
+                }
+            }
         }
     }
 
