@@ -8,6 +8,7 @@ pub mod db;
 pub mod egress_locale;
 pub mod features;
 pub mod forwarder;
+pub mod images;
 pub mod interceptor;
 pub mod quota;
 pub mod runtime;
@@ -118,6 +119,7 @@ pub fn build(
     let router = Router::new()
         .merge(auth::routes::create_auth_router())
         .merge(api::router(state.clone()))
+        .merge(images::routes())
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)

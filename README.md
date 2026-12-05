@@ -97,7 +97,16 @@ Session 立即失效。
 ## 网关
 
 Codex 的两种 base URL 写法都可以：`/backend-api/*`、`/api/codex/*`，
-另支持 `WS /backend-api/codex/responses`。每个请求：
+另支持 `WS /backend-api/codex/responses`。
+
+对外兼容的图像接口也通过同一网关暴露：`POST /v1/images/generations` 与
+`POST /v1/images/edits`（仅接受 Codex Bearer Token；`/v1/images/edits` 同时支持
+JSON 与 OpenAI SDK 的 `multipart/form-data`，自动转成上游 Codex JSON 格式并用上游登录
+的 Codex 身份转发到 `/backend-api/codex/images/{generations,edits}`）。模型名原样透传
+（如 `gpt-image-2.6-flare`、`gpt-image-2.6-sunburst`、`gpt-image-2` 等，缺省为
+`gpt-image-2`），不限次数、不计费，调用结果与 Token 用量记入请求日志。
+
+每个请求：
 
 1. 按 User-Agent 识别客户端系统（windows / linux / darwin），识别不出拒绝；macOS
    客户端由该账号的 Linux 登录服务，对上游呈现为 Linux 机器；
@@ -159,8 +168,8 @@ Credit 按到期时间从早到晚扣减，以请求获准时的有效期为准�
 GPT-6 系列、GPT-5.6 系列、GPT-5.5 按 2.5 倍，GPT-5.4 按 2 倍计费。
 `service_tier: "ultrafast"` 对 GPT-6.2 Sol / Astra 按 6 倍、GPT-6 Astra 按 8 倍，
 其他模型沿用 Fast 倍率。倍率按订阅内额度计算。只有 Responses 的标准 Token 计费并计入上游额度；Responses 中
-图片工具的用量（`image_generation`）只记录不计费，Images、Search 与其他请求只记日志，
-不扣费也不计入额度。
+图片工具的用量（`image_generation`）只记录不计费，`/v1/images/{generations,edits}`
+只记日志不扣费也不计入额度，Codex 内部透传的 Images、Search 等不计费。
 
 Credit 使用独立的速度倍率（2026-11-23 核对[官方价目表](https://learn.chatgpt.com/docs/pricing#speed-multipliers)）：
 GPT-6.2 Sol / Astra、GPT-6.1 Sol / Terra、GPT-6 Astra / Sol / Luna 的 Fast 为 2 倍；
