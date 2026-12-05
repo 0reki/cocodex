@@ -23,6 +23,50 @@ CREATE TABLE IF NOT EXISTS portal_users (
 ALTER TABLE portal_users DROP COLUMN IF EXISTS quota;
 ALTER TABLE portal_users DROP COLUMN IF EXISTS used;
 
+-- Credit grants are USD, independently expiring and consumed earliest expiry
+-- first. Debt preserves the full cost of an in-flight request that exceeds
+-- the remaining balance; it must be covered before more credit usage.
+CREATE TABLE IF NOT EXISTS portal_user_credit_wallets (
+  owner_user_id UUID PRIMARY KEY REFERENCES portal_users(id) ON DELETE CASCADE,
+  debt NUMERIC(20, 8) NOT NULL DEFAULT 0 CHECK (debt >= 0)
+);
+CREATE TABLE IF NOT EXISTS portal_user_credit_grants (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  owner_user_id UUID NOT NULL REFERENCES portal_users(id) ON DELETE CASCADE,
+  granted_by UUID REFERENCES portal_users(id) ON DELETE SET NULL,
+  amount NUMERIC(20, 8) NOT NULL CHECK (amount > 0),
+  remaining NUMERIC(20, 8) NOT NULL CHECK (remaining >= 0 AND remaining <= amount),
+  expires_at TIMESTAMPTZ(6) NOT NULL,
+  created_at TIMESTAMPTZ(6) NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_credit_grants_owner_expiry
+  ON portal_user_credit_grants (owner_user_id, expires_at, id);
+CREATE TABLE IF NOT EXISTS portal_user_credit_charges (
+  settlement_id TEXT PRIMARY KEY,
+  owner_user_id UUID NOT NULL REFERENCES portal_users(id) ON DELETE CASCADE,
+  amount NUMERIC(20, 8) NOT NULL CHECK (amount > 0),
+  request_time TIMESTAMPTZ(6) NOT NULL,
+  created_at TIMESTAMPTZ(6) NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_credit_charges_owner_created
+  ON portal_user_credit_charges (owner_user_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS portal_user_credit_allocations (
+  settlement_id TEXT NOT NULL REFERENCES portal_user_credit_charges(settlement_id) ON DELETE CASCADE,
+  grant_id UUID NOT NULL REFERENCES portal_user_credit_grants(id) ON DELETE CASCADE,
+  amount NUMERIC(20, 8) NOT NULL CHECK (amount > 0),
+  PRIMARY KEY (settlement_id, grant_id)
+);
+
+-- Once a user has exhausted a share, other users' later spend must not
+-- make that same included allowance available a second time.
+CREATE TABLE IF NOT EXISTS upstream_account_exhausted_user_shares (
+  account_id TEXT NOT NULL,
+  reset_at BIGINT NOT NULL,
+  owner_user_id UUID NOT NULL REFERENCES portal_users(id) ON DELETE CASCADE,
+  limit_percent DOUBLE PRECISION NOT NULL,
+  PRIMARY KEY (account_id, reset_at, owner_user_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_portal_users_role ON portal_users (role);
 CREATE INDEX IF NOT EXISTS idx_portal_users_enabled ON portal_users (enabled);
 
@@ -152,6 +196,8 @@ CREATE TABLE IF NOT EXISTS upstream_account_user_usage (
   updated_at TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
   PRIMARY KEY (account_id, reset_at, owner_user_id)
 );
+
+ALTER TABLE upstream_account_quota_windows ADD COLUMN IF NOT EXISTS exhausted_until BIGINT;
 
 CREATE TABLE IF NOT EXISTS upstream_account_quota_settlements (
   settlement_id TEXT PRIMARY KEY,

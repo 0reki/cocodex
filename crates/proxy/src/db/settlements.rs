@@ -41,6 +41,15 @@ pub struct Settlement {
     pub total_tokens: Option<i64>,
     #[serde(with = "scaled_usd_opt")]
     pub cost: Option<Usd>,
+    /// Actual USD debit; absent for included usage and legacy WAL records.
+    #[serde(
+        default,
+        with = "scaled_usd_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub credit_charge: Option<Usd>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_admitted_at: Option<String>,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
     pub request_time: String,
@@ -108,6 +117,7 @@ pub async fn flush(pool: &PgPool, batch: &[Settlement]) -> Result<FlushResult, s
         })
         .collect();
 
+    let mut tx = pool.begin().await?;
     let (accepted,): (serde_json::Value,) = sqlx::query_as(
         r#"
         WITH raw_input AS (
@@ -198,13 +208,38 @@ pub async fn flush(pool: &PgPool, batch: &[Settlement]) -> Result<FlushResult, s
         "#,
     )
     .bind(serde_json::Value::Array(payload))
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
 
     let strings = |value: serde_json::Value| -> Vec<String> {
         serde_json::from_value(value).unwrap_or_default()
     };
-    Ok(FlushResult {
-        accepted: strings(accepted),
-    })
+    let accepted = strings(accepted);
+    let mut debits: Vec<_> = batch
+        .iter()
+        .filter(|s| accepted.contains(&s.settlement_id))
+        .collect();
+    debits.sort_by_key(|s| (&s.owner_user_id, &s.settlement_id));
+    for item in debits {
+        if let (Some(owner), Some(amount), Some(at)) = (
+            item.owner_user_id.as_deref(),
+            item.credit_charge,
+            item.credit_admitted_at.as_deref(),
+        ) {
+            let at = chrono::DateTime::parse_from_rfc3339(at)
+                .map_err(|e| sqlx::Error::Protocol(format!("invalid credit admission time: {e}")))?
+                .with_timezone(&chrono::Utc);
+            // Deleted users' response logs have a NULL owner and no wallet.
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM portal_users WHERE id = $1::uuid)")
+                    .bind(owner)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if exists {
+                super::credits::charge(&mut tx, &item.settlement_id, owner, amount, at).await?;
+            }
+        }
+    }
+    tx.commit().await?;
+    Ok(FlushResult { accepted })
 }

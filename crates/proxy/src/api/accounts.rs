@@ -440,17 +440,23 @@ async fn test(
         Ok(None) => return fail(StatusCode::NOT_FOUND, "user not found"),
         Err(error) => return internal(error),
     };
-    if !ready
-        .quota
-        .check(&account.account_id, &principal.id, limit_percent)
-        .await
-        .allowed
+    let credit_at = match crate::billing::credits::admit(
+        &ready,
+        &account.account_id,
+        &principal.id,
+        limit_percent,
+    )
+    .await
     {
-        return fail(
-            StatusCode::TOO_MANY_REQUESTS,
-            "upstream_user_quota_exceeded",
-        );
-    }
+        Ok(at) => at,
+        Err(crate::billing::credits::AdmissionError::Exhausted) => {
+            return fail(
+                StatusCode::TOO_MANY_REQUESTS,
+                "upstream_user_quota_exceeded",
+            );
+        }
+        Err(error) => return internal(format!("Credit admission failed: {error:?}")),
+    };
     let text = Some(body.str("text"))
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| "test".into());
@@ -501,6 +507,23 @@ async fn test(
             .map(usage::extract)
     }) && let Some(cost) = ready.pricing.estimate(Some(&model), &usage.tokens_info)
     {
+        if let Some(at) = credit_at {
+            let settlement = serde_json::from_value::<crate::db::settlements::Settlement>(json!({
+                "settlementId": settlement_id, "ownerUserId": principal.id,
+                "path": "/api/openai-accounts/test", "modelId": model,
+                "cost": cost.0.to_string(), "creditCharge": cost.0.to_string(),
+                "creditAdmittedAt": at.to_rfc3339(), "requestTime": db::iso(at),
+                "statusCode": status,
+            }));
+            match settlement {
+                Ok(settlement) => {
+                    if let Err(error) = ready.settlements.enqueue(settlement).await {
+                        return internal(error);
+                    }
+                }
+                Err(error) => return internal(error),
+            }
+        }
         ready
             .quota
             .record(&settlement_id, &account.account_id, &principal.id, cost)

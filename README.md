@@ -109,7 +109,7 @@ Codex 的两种 base URL 写法都可以：`/backend-api/*`、`/api/codex/*`，
 2. 校验 Codex token 与 Session、用户状态
 3. 找到管理员分配给用户的 ChatGPT 账号（按 `account_id`），未分配返回 403
 4. 选该账号在此平台的登录（没有时用 `all` 登录），并换上该平台的真实 Codex User-Agent
-5. 计费请求（Responses、Images）先检查上游周额度分摊，超出返回 429
+5. Responses 先使用个人周额度；额度耗尽后使用未过期的美元 Credit，余额不足返回 429
 6. 上游返回 401 时用 refresh token 刷新后重放一次；仍失败返回 502，避免客户端误以为自己的登录失效
 
 WebSocket 的每一轮 `response.create` 都单独检查、单独结算。上游 access token 在过期
@@ -130,6 +130,23 @@ WebSocket 的每一轮 `response.create` 都单独检查、单独结算。上游
 该用户本周用量（美元）/ 全部用户本周用量。周窗口每 30 秒（`UPSTREAM_QUOTA_REFRESH_INTERVAL_MS`）
 从 `/wham/usage` 同步一次。
 
+管理员在用户列表的 **Credit** 中按美元发放金额并指定到期时间，可多次发放；
+额度信息显示剩余 Credit，“我的用量”页显示余额、最近到期时间、各笔发放和最近 100 笔扣费。
+接口为 `GET /api/my-credits`（本人）、`GET /api/users/{id}/credits`（管理员）及
+`POST /api/users/{id}/credits`，发放参数例如
+`{"amount":"10.00","expiresAt":"2026-12-31T15:00:00Z"}`。金额和余额以美元小数字符串返回，精度为 8 位。
+
+个人额度耗尽后，即使上游仍有订阅额度，也按 Credit 价格扣款；上游短窗口或周窗口
+达到 100% 时也必须有个人 Credit，网关继续转发，由上游决定是否接受超额用量并扣除
+上游真实 Credit。网关分配的余额是本地用户账本，不会替上游充值或修改上游扣费设置。
+当前周内已耗尽的个人份额不会因为其他人的后续消费而再次开放；上调份额可开放新增额度，
+周窗口重置后恢复优先使用周额度。
+
+Credit 按到期时间从早到晚扣减，以请求获准时的有效期为准，已开始的请求可结算完毕。
+费用在上游返回 Token 用量后确定，已开始的请求（含并发请求）可能产生超出余额的费用，
+差额记为待抵扣费用，后续必须补足才可继续使用 Credit；不静默丢弃费用。
+没有逐 Token 用量的语音调用继续受周额度限制；图片和其他原有不计费路径不消耗本地 Credit。
+
 ## 计费与结算
 
 网关不额外限制 HTTP 请求体或客户端发来的 WebSocket 消息 / 帧大小，控制台和登录接口
@@ -144,6 +161,13 @@ GPT-6 系列、GPT-5.6 系列、GPT-5.5 按 2.5 倍，GPT-5.4 按 2 倍计费。
 其他模型沿用 Fast 倍率。倍率按订阅内额度计算。只有 Responses 的标准 Token 计费并计入上游额度；Responses 中
 图片工具的用量（`image_generation`）只记录不计费，Images、Search 与其他请求只记日志，
 不扣费也不计入额度。
+
+Credit 使用独立的速度倍率（2026-11-23 核对[官方价目表](https://learn.chatgpt.com/docs/pricing#speed-multipliers)）：
+GPT-6.2 Sol / Astra、GPT-6.1 Sol / Terra、GPT-6 Astra / Sol / Luna 的 Fast 为 2 倍；
+GPT-6 Astra 和 GPT-6.1 Sol 的 Ultrafast 为 6 倍（两者订阅内为 8 倍）。
+GPT-6.2 Sol / Astra 的 Credit Ultrafast 至 2027-02-28（太平洋时间）为 3 倍，
+2027-03-01 00:00 Pacific（08:00 UTC）起自动恢复 6 倍。基础美元价格沿用下表及
+`OPENAI_MODEL_PRICING_JSON` 的配置，与周额度用量分开结算；即使此时上游实际消耗的仍是订阅额度也相同。
 
 | 计费项 | Input | Cached input | Output |
 | --- | ---: | ---: | ---: |
@@ -176,7 +200,7 @@ GPT-6.1 Terra 的 Standard 价格按同一价目表
 $0.04 / credit 折算；订阅额度 Fast 模式按 2.5 倍计费，缓存写入不单独收费。
 
 每个响应先写入并 fsync 本地 WAL（默认与配置文件同目录，`RESPONSE_SETTLEMENT_WAL_PATH`
-可覆盖），再按批（默认 200 条或 1 秒）用一条 SQL 原子写入日志、用户花费和按用户的
+可覆盖），再按批（默认 200 条或 1 秒）在同一事务内原子写入日志、Credit 扣费和按用户的
 小时汇总；失败指数退避重试。启动时重放未确认记录（兼容旧 Node 版写下的 WAL），
 收到 `SIGTERM` / `SIGINT` 时停止接收连接并写完剩余记录。
 

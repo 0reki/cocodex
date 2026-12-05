@@ -238,7 +238,7 @@ impl Pricing {
 }
 
 /// Earlier models billed at 8x for the `ultrafast` tier.
-const ULTRAFAST_MODELS: [&str; 1] = ["gpt-6-astra"];
+const ULTRAFAST_MODELS: [&str; 2] = ["gpt-6-astra", "gpt-6.1-sol"];
 
 /// Priority ("fast") processing is billed at a model-specific multiple, and
 /// `ultrafast` at 6x on GPT-6.2 or 8x on earlier supported models (elsewhere,
@@ -284,9 +284,87 @@ pub fn apply_service_tier(
     Some(Usd::divide(cost.0 * numerator, denominator))
 }
 
+/// Purchased-credit / PAYG speed rates, checked 2026-11-23 against
+/// https://learn.chatgpt.com/docs/pricing#speed-multipliers . The GPT-6.2
+/// promotion ends at midnight March 1, 2027 Pacific (UTC-8).
+pub fn apply_credit_service_tier(
+    cost: Option<Usd>,
+    service_tier: Option<&str>,
+    model: Option<&str>,
+    at: chrono::DateTime<chrono::Utc>,
+) -> Option<Usd> {
+    let tier = service_tier.unwrap_or_default().trim().to_ascii_lowercase();
+    let model = model
+        .map(|m| base_model_id(m.trim()).to_ascii_lowercase())
+        .unwrap_or_default();
+    let multiplier = match (model.as_str(), tier.as_str()) {
+        ("gpt-6.2-astra" | "gpt-6.2-sol", "ultrafast") => {
+            if at.timestamp() < 1_803_888_000 {
+                3
+            } else {
+                6
+            }
+        }
+        ("gpt-6-astra" | "gpt-6.1-sol", "ultrafast") => 6,
+        (
+            "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.1-sol" | "gpt-6.1-terra" | "gpt-6-astra"
+            | "gpt-6-sol" | "gpt-6-luna",
+            "priority" | "ultrafast",
+        ) => 2,
+        _ => return apply_service_tier(cost, service_tier, Some(&model)),
+    };
+    cost.map(|cost| Usd(cost.0 * multiplier))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn purchased_credit_rates_and_pacific_promotion_boundary() {
+        let before = chrono::DateTime::parse_from_rfc3339("2027-03-01T07:59:59Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let after = chrono::DateTime::parse_from_rfc3339("2027-03-01T08:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let one = Usd::parse("1");
+        for (model, fast, ultra) in [
+            ("gpt-6.2-sol", "2", "3"),
+            ("gpt-6.2-astra", "2", "3"),
+            ("gpt-6-astra", "2", "6"),
+            ("gpt-6.1-sol", "2", "6"),
+            ("gpt-6.1-terra", "2", "2"),
+            ("gpt-6-sol", "2", "2"),
+            ("gpt-6-luna", "2", "2"),
+        ] {
+            assert_eq!(
+                apply_credit_service_tier(one, Some("priority"), Some(model), before),
+                Usd::parse(fast)
+            );
+            assert_eq!(
+                apply_credit_service_tier(one, Some("ultrafast"), Some(model), before),
+                Usd::parse(ultra)
+            );
+            assert_eq!(
+                apply_credit_service_tier(one, None, Some(model), before),
+                one
+            );
+        }
+        assert_eq!(
+            apply_credit_service_tier(
+                one,
+                Some(" ULTRAFAST "),
+                Some("gpt-6.2-sol-2026-11-17"),
+                after
+            ),
+            Usd::parse("6")
+        );
+        assert_eq!(
+            apply_credit_service_tier(None, Some("priority"), Some("unknown"), before),
+            None
+        );
+    }
 
     fn info(value: Value) -> Map<String, Value> {
         value.as_object().unwrap().clone()
@@ -369,7 +447,7 @@ mod tests {
         assert_eq!(tiered("priority", "gpt-6.1-terra"), "2.50000000");
         assert_eq!(tiered("ultrafast", "gpt-6-astra"), "8.00000000");
         assert_eq!(tiered("ultrafast", "gpt-6-astra-2026-09-29"), "8.00000000");
-        assert_eq!(tiered("ultrafast", "gpt-6.1-sol"), "2.50000000");
+        assert_eq!(tiered("ultrafast", "gpt-6.1-sol"), "8.00000000");
         for slug in ["gpt-6-luna", "gpt-rosalind-research"] {
             assert!(
                 pricing

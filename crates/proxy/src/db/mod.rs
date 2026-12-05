@@ -5,6 +5,7 @@ pub mod accounts;
 pub mod assignments;
 pub mod client_sessions;
 pub mod conversations;
+pub mod credits;
 pub mod feature_usage;
 pub mod invitations;
 pub mod logs;

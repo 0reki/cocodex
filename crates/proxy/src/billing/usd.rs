@@ -34,7 +34,7 @@ impl Usd {
             Some(index) => (&rest[..index], rest[index + 1..].parse::<i32>().ok()?),
             None => (rest, 0),
         };
-        if exponent.abs() > 100 {
+        if exponent.checked_abs()? > 100 {
             return None;
         }
         let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));

@@ -458,23 +458,34 @@ impl CustomInterceptor {
         }
     }
 
-    async fn quota_rejection(
+    async fn admit_quota(
         ready: &Ready,
         account_id: &str,
         user: &PortalUser,
-    ) -> Option<Rejection> {
-        let limit = user.weekly_share_percent;
-        let decision = ready.quota.check(account_id, &user.id, limit).await;
-        (!decision.allowed).then(|| {
-            Rejection::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "upstream_user_quota_exceeded",
-                format!(
-                    "Your share of the upstream account's weekly quota is used up ({:.1}% of {limit}%)",
-                    decision.allocated_percent,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, Rejection> {
+        use crate::billing::credits::{self, AdmissionError};
+        credits::admit(ready, account_id, &user.id, user.weekly_share_percent)
+            .await
+            .map_err(|error| match error {
+                AdmissionError::Exhausted => Rejection::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "upstream_user_quota_exceeded",
+                    "Your included allowance is exhausted and no unexpired Credit balance remains",
                 ),
-            )
-        })
+                AdmissionError::Unavailable(error) => {
+                    warn!(%error, "credit admission lookup failed");
+                    Rejection::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "database_unavailable",
+                        "Failed to check Credit balance",
+                    )
+                }
+                AdmissionError::SettlementUnavailable => Rejection::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "settlement_unavailable",
+                    "Credit settlement is unavailable",
+                ),
+            })
     }
 
     /// Checks an authenticated request and picks its upstream login.
@@ -580,10 +591,20 @@ impl CustomInterceptor {
                 .target_path
                 .trim_end_matches('/')
                 .ends_with("/codex/realtime/calls");
-        if draws_quota
-            && let Some(rejection) = Self::quota_rejection(&ready, &account_id, &user).await
-        {
-            return Err(rejection);
+        if draws_quota {
+            let credit_at = Self::admit_quota(&ready, &account_id, &user).await?;
+            // Realtime calls do not report token usage through this settlement
+            // path, so they cannot be admitted against a dollar wallet.
+            if credit_at.is_some() && !classify_backend_kind(&ctx.target_path).billable() {
+                return Err(Rejection::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "upstream_user_quota_exceeded",
+                    "Included voice allowance is exhausted",
+                ));
+            }
+            if let Ok(mut obs) = ctx.observation.lock() {
+                obs.current.credit_admitted_at = credit_at;
+            }
         }
         ctx.owner = Some(user);
 
@@ -660,7 +681,7 @@ impl CustomInterceptor {
     }
 
     /// Writes one response to the log, the user's spend and the quota share.
-    fn settle(
+    async fn settle(
         &self,
         ready: &Arc<Ready>,
         ctx: &RequestContext,
@@ -686,11 +707,8 @@ impl CustomInterceptor {
             .as_ref()
             .map(|u| u.tokens_info.clone())
             .unwrap_or_default();
-        let cost = pricing::apply_service_tier(
-            ready.pricing.estimate(Some(&model), &tokens_info),
-            response.service_tier(),
-            Some(&model),
-        );
+        let base_cost = ready.pricing.estimate(Some(&model), &tokens_info);
+        let cost = pricing::apply_service_tier(base_cost, response.service_tier(), Some(&model));
         let charge = if kind.billable() {
             cost.unwrap_or_default()
         } else {
@@ -712,6 +730,17 @@ impl CustomInterceptor {
         let started_at = chrono::Utc::now()
             - chrono::Duration::from_std(response.started_at.elapsed()).unwrap_or_default();
         let settlement_id = uuid::Uuid::new_v4().to_string();
+        let credit_charge = response
+            .credit_admitted_at
+            .filter(|_| kind.billable())
+            .and_then(|at| {
+                pricing::apply_credit_service_tier(
+                    base_cost,
+                    response.service_tier(),
+                    Some(&model),
+                    at,
+                )
+            });
         let settlement = Settlement {
             settlement_id: settlement_id.clone(),
             intent_id: Some(ctx.request_id.clone()),
@@ -736,6 +765,8 @@ impl CustomInterceptor {
                 .and_then(|u| u.total_tokens)
                 .map(|v| v as i64),
             cost,
+            credit_charge,
+            credit_admitted_at: response.credit_admitted_at.map(|at| at.to_rfc3339()),
             error_code: response.error_code.clone(),
             error_message: response
                 .error_message
@@ -751,12 +782,12 @@ impl CustomInterceptor {
                 "service tier of a settled response"
             );
         }
-        let ready = ready.clone();
         let account_id = ctx.metadata.get(META_ACCOUNT).cloned();
+        if let Err(error) = ready.settlements.enqueue(settlement).await {
+            warn!(%error, "failed to queue settlement");
+        }
+        let ready = ready.clone();
         tokio::spawn(async move {
-            if let Err(error) = ready.settlements.enqueue(settlement).await {
-                warn!(%error, "failed to queue settlement");
-            }
             if charge.0 > 0
                 && let Some(account_id) = account_id
             {
@@ -778,7 +809,7 @@ impl CustomInterceptor {
         }
         if let Ok(ready) = self.runtime.ready().await {
             for response in finished {
-                self.settle(&ready, ctx, response, 200, None, false);
+                self.settle(&ready, ctx, response, 200, None, false).await;
             }
         }
     }
@@ -1114,7 +1145,15 @@ impl Interceptor for CustomInterceptor {
             Err(rejection) => Some(rejection),
             Ok(user) => match ctx.metadata.get(META_ACCOUNT) {
                 Some(account_id) if classify_backend_kind(&ctx.target_path).billable() => {
-                    Self::quota_rejection(&ready, account_id, &user).await
+                    match Self::admit_quota(&ready, account_id, &user).await {
+                        Ok(at) => {
+                            if let Ok(mut obs) = ctx.observation.lock() {
+                                obs.current.credit_admitted_at = at;
+                            }
+                            None
+                        }
+                        Err(rejection) => Some(rejection),
+                    }
                 }
                 _ => None,
             },
@@ -1230,7 +1269,8 @@ impl Interceptor for CustomInterceptor {
             status_code.unwrap_or(502)
         };
         for response in responses {
-            self.settle(&ready, ctx, response, status, error, client_left);
+            self.settle(&ready, ctx, response, status, error, client_left)
+                .await;
         }
     }
 }

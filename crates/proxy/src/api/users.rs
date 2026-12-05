@@ -159,6 +159,10 @@ async fn my_usage(Db(ready): Db, principal: Principal) -> Response {
         target.extend(fields);
     }
     body["features"] = features;
+    body["credits"] = match db::credits::balance(&ready.db, &principal.id).await {
+        Ok(balance) => balance.map_or(Value::Null, |b| b.to_json()),
+        Err(error) => return no_store(internal(error)),
+    };
     body["users"] = users
         .iter()
         .filter(|user| {
@@ -275,10 +279,11 @@ async fn create_invitation(Db(ready): Db, principal: Principal, headers: HeaderM
 }
 
 async fn list_users(Db(ready): Db) -> Response {
-    let (users, views, quotas) = match tokio::try_join!(
+    let (users, views, quotas, credits) = match tokio::try_join!(
         db::users::list(&ready.db),
         assignment_views(&ready),
         db::profiles::user_settings(&ready.db),
+        db::credits::balances(&ready.db),
     ) {
         Ok(result) => result,
         Err(error) => return internal(error),
@@ -287,6 +292,10 @@ async fn list_users(Db(ready): Db) -> Response {
         .iter()
         .map(|user| {
             let mut value = public_user(user, Some(views.get(&user.id)));
+            value["credits"] = credits
+                .iter()
+                .find(|b| b.owner_user_id == user.id)
+                .map_or(Value::Null, db::credits::Balance::to_json);
             value["quota"] = quotas
                 .iter()
                 .find(|quota| quota.user_id == user.id)

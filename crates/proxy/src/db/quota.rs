@@ -11,6 +11,7 @@ pub struct Window {
     pub used_percent: f64,
     pub synced_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    pub exhausted_until: Option<i64>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -25,7 +26,7 @@ pub struct MemberUsage {
 pub async fn get_window(pool: &PgPool, account_id: &str) -> Result<Option<Window>, sqlx::Error> {
     sqlx::query_as(
         r#"
-        SELECT account_id, reset_at, used_percent::float8 AS used_percent, synced_at, updated_at
+        SELECT account_id, reset_at, used_percent::float8 AS used_percent, synced_at, updated_at, exhausted_until
         FROM upstream_account_quota_windows
         WHERE account_id = $1
         "#,
@@ -64,7 +65,7 @@ pub async fn sync_window(
           END,
           synced_at = now(),
           updated_at = now()
-        RETURNING account_id, reset_at, used_percent::float8 AS used_percent, synced_at, updated_at
+        RETURNING account_id, reset_at, used_percent::float8 AS used_percent, synced_at, updated_at, exhausted_until
         "#,
     )
     .bind(account_id)
@@ -72,6 +73,30 @@ pub async fn sync_window(
     .bind(used_percent)
     .fetch_one(pool)
     .await
+}
+
+/// Persist the exhausted share for this weekly window. Raising the profile
+/// limit unlocks the additional included allowance; a reset uses a new key.
+pub async fn share_exhausted(
+    pool: &PgPool,
+    account: &str,
+    reset_at: i64,
+    owner: &str,
+    allocated: f64,
+    limit: f64,
+) -> Result<bool, sqlx::Error> {
+    if allocated >= limit {
+        sqlx::query(
+            "INSERT INTO upstream_account_exhausted_user_shares (account_id, reset_at, owner_user_id, limit_percent)
+             VALUES ($1, $2, $3::uuid, $4) ON CONFLICT (account_id, reset_at, owner_user_id)
+             DO UPDATE SET limit_percent = GREATEST(upstream_account_exhausted_user_shares.limit_percent, EXCLUDED.limit_percent)",
+        ).bind(account).bind(reset_at).bind(owner).bind(limit).execute(pool).await?;
+        return Ok(true);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM upstream_account_exhausted_user_shares
+         WHERE account_id = $1 AND reset_at = $2 AND owner_user_id = $3::uuid AND limit_percent >= $4)",
+    ).bind(account).bind(reset_at).bind(owner).bind(limit).fetch_one(pool).await
 }
 
 /// Usage of every user assigned to the account within the window.

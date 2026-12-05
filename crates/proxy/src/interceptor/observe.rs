@@ -60,6 +60,8 @@ pub enum Terminal {
 #[derive(Debug, Clone)]
 pub struct ResponseObservation {
     pub started_at: Instant,
+    /// Credit eligibility was checked for this individual HTTP/WS turn.
+    pub credit_admitted_at: Option<chrono::DateTime<chrono::Utc>>,
     /// The model the client asked for: the `response.create` frame's model
     /// on a WebSocket turn, or the request's `x-codex-routing-hint` on HTTP.
     pub requested_model: Option<String>,
@@ -102,6 +104,7 @@ impl ResponseObservation {
     pub fn new(started_at: Instant) -> Self {
         Self {
             started_at,
+            credit_admitted_at: None,
             requested_model: None,
             completed_model: None,
             requested_service_tier: None,

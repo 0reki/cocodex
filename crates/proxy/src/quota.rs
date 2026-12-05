@@ -25,6 +25,7 @@ struct Snapshot {
     used_percent: f64,
     usage: HashMap<String, f64>,
     updated_at: String,
+    exhausted_until: Option<i64>,
 }
 
 impl Snapshot {
@@ -77,24 +78,59 @@ impl QuotaService {
         account_id: &str,
         owner: &str,
         limit_percent: f64,
-    ) -> QuotaDecision {
-        let snapshot = self.snapshots.read().await.get(account_id).cloned();
+    ) -> Result<QuotaDecision, sqlx::Error> {
+        let mut snapshot = self.snapshots.read().await.get(account_id).cloned();
+        if snapshot.as_ref().is_none_or(|s| !s.is_current()) {
+            if let Some(window) = db::quota::get_window(&self.pool, account_id).await?
+                && window.reset_at > now_secs() as i64
+            {
+                let restored = Snapshot {
+                    reset_at: window.reset_at,
+                    used_percent: window.used_percent,
+                    usage: db::quota::usage_by_user(&self.pool, account_id, window.reset_at)
+                        .await?
+                        .into_iter()
+                        .collect(),
+                    updated_at: db::iso(window.updated_at),
+                    exhausted_until: window.exhausted_until,
+                };
+                self.snapshots
+                    .write()
+                    .await
+                    .insert(account_id.to_string(), restored.clone());
+                snapshot = Some(restored);
+            }
+            self.sync_in_background(account_id);
+        }
         match snapshot {
             Some(snapshot) if snapshot.is_current() => {
                 let allocated = snapshot.allocated_percent(owner);
-                QuotaDecision {
-                    allowed: allocated < limit_percent,
+                let exhausted = db::quota::share_exhausted(
+                    &self.pool,
+                    account_id,
+                    snapshot.reset_at,
+                    owner,
+                    allocated,
+                    limit_percent,
+                )
+                .await?;
+                Ok(QuotaDecision {
+                    allowed: !exhausted
+                        && snapshot.used_percent < 100.0
+                        && snapshot
+                            .exhausted_until
+                            .is_none_or(|until| until <= now_secs() as i64),
                     allocated_percent: allocated,
                     reset_at: Some(snapshot.reset_at),
-                }
+                })
             }
             _ => {
                 self.sync_in_background(account_id);
-                QuotaDecision {
-                    allowed: true,
+                Ok(QuotaDecision {
+                    allowed: limit_percent > 0.0,
                     allocated_percent: 0.0,
                     reset_at: None,
-                }
+                })
             }
         }
     }
@@ -130,18 +166,38 @@ impl QuotaService {
             return Ok(None);
         };
         let usage = self.accounts.usage(&account).await.map_err(|e| e.message)?;
-        let Some(weekly) = RateLimit::from_usage(&usage).weekly() else {
+        let rate_limit = RateLimit::from_usage(&usage);
+        let Some(weekly) = rate_limit.weekly() else {
             return Ok(None);
         };
-        self.store_window(account_id, weekly).await?;
+        self.store_window(account_id, weekly, &rate_limit).await?;
         Ok(Some(weekly))
     }
 
-    async fn store_window(&self, account_id: &str, weekly: Window) -> Result<(), String> {
+    async fn store_window(
+        &self,
+        account_id: &str,
+        weekly: Window,
+        rate: &RateLimit,
+    ) -> Result<(), String> {
         let window =
             db::quota::sync_window(&self.pool, account_id, weekly.reset_at, weekly.used_percent)
                 .await
                 .map_err(|e| e.to_string())?;
+        let exhausted_until = [rate.primary, rate.secondary]
+            .into_iter()
+            .flatten()
+            .filter(|w| w.used_percent >= 100.0 && w.reset_at > now_secs() as i64)
+            .map(|w| w.reset_at)
+            .max();
+        sqlx::query(
+            "UPDATE upstream_account_quota_windows SET exhausted_until = $2 WHERE account_id = $1",
+        )
+        .bind(account_id)
+        .bind(exhausted_until)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
         let usage = db::quota::usage_by_user(&self.pool, account_id, window.reset_at)
             .await
             .map_err(|e| e.to_string())?
@@ -154,6 +210,7 @@ impl QuotaService {
                 used_percent: window.used_percent,
                 usage,
                 updated_at: db::iso(window.updated_at),
+                exhausted_until,
             },
         );
         Ok(())
@@ -275,7 +332,7 @@ impl QuotaService {
                 }},
             }));
         };
-        self.store_window(account_id, weekly).await?;
+        self.store_window(account_id, weekly, &rate_limit).await?;
         let snapshot = self
             .snapshots
             .read()
@@ -331,6 +388,7 @@ mod tests {
             used_percent: 60.0,
             usage: HashMap::from([("a".to_string(), 3.0), ("b".to_string(), 1.0)]),
             updated_at: String::new(),
+            exhausted_until: None,
         };
         assert_eq!(snapshot.allocated_percent("a"), 45.0);
         assert_eq!(snapshot.allocated_percent("b"), 15.0);
