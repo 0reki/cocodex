@@ -9,6 +9,7 @@ import {
 import { useCallback } from "react";
 
 import { ErrorState, LoadingState, PageHeader, Tooltip } from "@/components/ui";
+import { CreditWallet } from "@/components/credits";
 import { useResource } from "@/hooks/use-resource";
 import { useAuth } from "@/lib/auth";
 import type {
@@ -262,6 +263,10 @@ export function MyUsagePage() {
         <ErrorState message={error} retry={() => void reload()} />
       ) : null}
       {loading && !data ? <LoadingState label="正在读取实时额度" /> : null}
+
+      <div className="rounded-xl border bg-background p-5">
+        <CreditWallet />
+      </div>
 
       {data ? (
         <>

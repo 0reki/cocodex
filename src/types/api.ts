@@ -1,11 +1,35 @@
 export type PortalRole = "admin" | "user";
 
+export type CreditBalance = {
+  currency: "USD";
+  available: string;
+  debt: string;
+  granted: string;
+  spent: string;
+  nextExpiresAt: string | null;
+};
+
+export type CreditsResponse = {
+  ok: true;
+  credits: CreditBalance;
+  grants: {
+    id: string;
+    amount: string;
+    remaining: string;
+    expiresAt: string;
+    createdAt: string;
+    expired: boolean;
+  }[];
+  charges: { settlementId: string; amount: string; requestTime: string }[];
+};
+
 export type PortalUser = {
   id: string;
   username: string;
   role: PortalRole;
   enabled: boolean;
   balance?: number;
+  credits?: CreditBalance | null;
   accountId?: string | null;
   sourceAccountId?: string | null;
   // Admin user list only: the quota the user's profile and overrides give.
@@ -192,6 +216,7 @@ export type MyUsageResponse = {
   capturedAt: string;
   limitPercent: number;
   features?: FeatureUsage[];
+  credits?: CreditBalance | null;
   users: PortalUser[];
   pools: {
     standard: UserQuotaPool;

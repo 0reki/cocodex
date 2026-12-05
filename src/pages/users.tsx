@@ -13,6 +13,7 @@ import {
   Tooltip,
 } from "@/components/ui";
 import { useResource } from "@/hooks/use-resource";
+import { CreditWallet, creditUsd } from "@/components/credits";
 import { jsonBody } from "@/lib/api";
 import {
   PORTAL_PASSWORD_MAX_LENGTH,
@@ -371,6 +372,7 @@ export function UsersPage() {
   const { api, user: currentUser, updateCurrentUser } = useAuth();
   const [editing, setEditing] = useState<PortalUser | "new" | null>(null);
   const [editingQuota, setEditingQuota] = useState<PortalUser | null>(null);
+  const [editingCredits, setEditingCredits] = useState<PortalUser | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [invitation, setInvitation] = useState<PortalInvitationResponse | null>(
@@ -495,6 +497,7 @@ export function UsersPage() {
                   <TableHead>状态</TableHead>
                   <TableHead>上游账号</TableHead>
                   <TableHead>额度</TableHead>
+                  <TableHead>Credit 余额</TableHead>
                   <TableHead>创建时间</TableHead>
                   <TableHead className="text-right">操作</TableHead>
                 </TableRow>
@@ -552,6 +555,16 @@ export function UsersPage() {
                     <TableCell>
                       <QuotaSummary item={item} />
                     </TableCell>
+                    <TableCell>
+                      <div className="font-medium">
+                        {creditUsd(item.credits?.available)}
+                      </div>
+                      {item.credits?.nextExpiresAt ? (
+                        <div className="text-xs text-muted-foreground">
+                          {formatDate(item.credits.nextExpiresAt)} 到期
+                        </div>
+                      ) : null}
+                    </TableCell>
                     <TableCell className="text-muted-foreground">
                       {formatDate(item.createdAt)}
                     </TableCell>
@@ -570,6 +583,13 @@ export function UsersPage() {
                           onClick={() => setEditingQuota(item)}
                         >
                           额度
+                        </Button>
+                        <Button
+                          variant="outline"
+                          type="button"
+                          onClick={() => setEditingCredits(item)}
+                        >
+                          Credit
                         </Button>
                         {item.enabled ? (
                           <Tooltip
@@ -638,6 +658,18 @@ export function UsersPage() {
               setEditingQuota(null);
               void reload();
             }}
+          />
+        </Modal>
+      ) : null}
+
+      {editingCredits ? (
+        <Modal
+          title={`${editingCredits.username} 的 Credit`}
+          onClose={() => setEditingCredits(null)}
+        >
+          <CreditWallet
+            owner={editingCredits}
+            onGranted={() => void reload()}
           />
         </Modal>
       ) : null}
