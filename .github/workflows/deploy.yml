@@ -9,6 +9,10 @@ on:
         description: Deploy the published release to the server
         type: boolean
         default: true
+      frontend_ref:
+        description: Console branch, tag or commit to build
+        type: string
+        default: refactor/react-router-vite
 
 permissions:
   contents: read
@@ -18,21 +22,17 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  DEPLOY_BRANCH: refs/heads/feat/chatgpt-subscription-client-auth
   ASSET: cocodex-x86_64-unknown-linux-gnu
+  FRONTEND_ASSET: cocodex-frontend.tar.gz
 
 jobs:
-  release:
-    name: Test, build and publish
+  backend:
+    name: Gateway — test and build
     if: >-
       github.triggering_actor == github.repository_owner &&
       github.ref == 'refs/heads/feat/chatgpt-subscription-client-auth'
     # The oldest supported runner, so the binary runs on older glibc too.
     runs-on: ubuntu-22.04
-    permissions:
-      contents: write
-    outputs:
-      tag: ${{ steps.publish.outputs.tag }}
 
     services:
       postgres:
@@ -89,23 +89,103 @@ jobs:
       - name: Build
         run: cargo build --release --locked
 
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend
+          path: crates/proxy/target/release/cocodex
+          if-no-files-found: error
+          retention-days: 1
+
+  frontend:
+    name: Console — check and build
+    if: >-
+      github.triggering_actor == github.repository_owner &&
+      github.ref == 'refs/heads/feat/chatgpt-subscription-client-auth'
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.commit.outputs.commit }}
+    steps:
+      - name: Checkout console
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.frontend_ref }}
+          persist-credentials: false
+
+      - name: Commit
+        id: commit
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.2.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Build
+        run: pnpm build
+
+      # What the console image runs: the static build and its Node server
+      # (Node built-ins only, no node_modules).
+      - name: Package
+        run: tar -czf "$FRONTEND_ASSET" dist server.mjs
+
+      - name: Upload bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend
+          path: ${{ env.FRONTEND_ASSET }}
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: Publish release
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.publish.outputs.tag }}
+    steps:
+      - name: Download builds
+        uses: actions/download-artifact@v4
+        with:
+          path: build
+
       - name: Publish release
         id: publish
         env:
           GH_TOKEN: ${{ github.token }}
+          FRONTEND_COMMIT: ${{ needs.frontend.outputs.commit }}
         run: |
           set -euo pipefail
           tag="build-${GITHUB_RUN_NUMBER}-${GITHUB_SHA::7}"
           mkdir -p dist
-          cp target/release/cocodex "dist/${ASSET}"
-          (cd dist && sha256sum "${ASSET}" > "${ASSET}.sha256")
+          cp build/backend/cocodex "dist/${ASSET}"
+          cp "build/frontend/${FRONTEND_ASSET}" "dist/${FRONTEND_ASSET}"
+          echo "$FRONTEND_COMMIT" > dist/cocodex-frontend.commit
+          (cd dist && for f in "${ASSET}" "${FRONTEND_ASSET}"; do sha256sum "$f" > "$f.sha256"; done)
           # A re-run of the same run keeps the release it already published.
           if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$tag" dist/* \
               --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" \
               --title "$tag" \
-              --notes "Gateway binary (x86_64 Linux, glibc) built from ${GITHUB_SHA}."
+              --notes "Gateway binary (x86_64 Linux, glibc) built from ${GITHUB_SHA}; console built from ${FRONTEND_COMMIT}."
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
