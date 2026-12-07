@@ -16,6 +16,7 @@ import { jsonBody } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { formatDate } from "@/lib/format";
 import {
+  DEFAULT_OPENAI_API_ENDPOINT,
   loadOpenAIApiEndpoints,
   type OpenAIApiEndpoint,
 } from "@/lib/runtime-config";
@@ -162,20 +163,20 @@ function CodeTabs({ codes }: { codes: Record<string, string> }) {
 
 function ApiDocs() {
   const [endpoints, setEndpoints] = useState<OpenAIApiEndpoint[]>([
-    {
-      id: "same-origin",
-      label: "当前站点",
-      baseUrl: window.location.origin,
-    },
+    DEFAULT_OPENAI_API_ENDPOINT,
   ]);
-  const [selectedEndpointId, setSelectedEndpointId] = useState("same-origin");
+  const [selectedEndpointId, setSelectedEndpointId] = useState(
+    DEFAULT_OPENAI_API_ENDPOINT.id,
+  );
 
   useEffect(() => {
     const controller = new AbortController();
     void loadOpenAIApiEndpoints(controller.signal).then((loadedEndpoints) => {
       if (controller.signal.aborted) return;
       setEndpoints(loadedEndpoints);
-      setSelectedEndpointId(loadedEndpoints[0]?.id ?? "same-origin");
+      setSelectedEndpointId(
+        loadedEndpoints[0]?.id ?? DEFAULT_OPENAI_API_ENDPOINT.id,
+      );
     });
     return () => controller.abort();
   }, []);
@@ -183,7 +184,7 @@ function ApiDocs() {
   const selectedEndpoint =
     endpoints.find((endpoint) => endpoint.id === selectedEndpointId) ??
     endpoints[0];
-  const baseUrl = `${selectedEndpoint?.baseUrl ?? window.location.origin}/v1`;
+  const baseUrl = `${(selectedEndpoint ?? DEFAULT_OPENAI_API_ENDPOINT).baseUrl}/v1`;
   const responsesPython = `from openai import OpenAI
 
 client = OpenAI(base_url="${baseUrl}", api_key="<YOUR_API_KEY>")
@@ -224,12 +225,6 @@ for await (const event of stream) {
   return (
     <section className="grid gap-4">
       <h2 className="text-lg font-semibold">API 使用方式</h2>
-      <p className="text-sm text-muted-foreground">
-        兼容 OpenAI Responses API：任意 OpenAI SDK 把 base URL
-        指向下面的地址、API Key 填这里创建的 Key
-        即可。服务端不存储对话：多轮对话请在 input 里带上完整历史，不支持
-        previous_response_id 与 background。用量计入你的额度。
-      </p>
       {endpoints.length > 1 ? (
         <div className="flex flex-wrap gap-2" aria-label="API 入口">
           {endpoints.map((endpoint) => (

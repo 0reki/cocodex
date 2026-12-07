@@ -30,14 +30,15 @@ function parseEndpoint(value: unknown): OpenAIApiEndpoint | null {
   }
 }
 
+// The gateway's public API origin, used unless /config.json lists others.
+export const DEFAULT_OPENAI_API_ENDPOINT: OpenAIApiEndpoint = {
+  id: "default",
+  label: "默认入口",
+  baseUrl: "https://api-tokyo.cocodex.app",
+};
+
 export async function loadOpenAIApiEndpoints(signal?: AbortSignal) {
-  const fallback: OpenAIApiEndpoint[] = [
-    {
-      id: "same-origin",
-      label: "当前站点",
-      baseUrl: window.location.origin,
-    },
-  ];
+  const fallback: OpenAIApiEndpoint[] = [DEFAULT_OPENAI_API_ENDPOINT];
 
   try {
     const response = await fetch("/config.json", {
