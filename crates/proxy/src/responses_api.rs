@@ -130,26 +130,23 @@ pub(crate) async fn resolve_api_key(
 async fn api_key_caller(
     state: &AppState,
     headers: &HeaderMap,
-) -> Result<Option<ApiKeyCaller>, Response> {
+) -> Result<Option<ApiKeyCaller>, (StatusCode, &'static str, &'static str)> {
     let Some(key) = bearer(headers).filter(|token| db::api_keys::is_api_key(token)) else {
         return Ok(None);
     };
     let ready = state.runtime.ready().await.map_err(|error| match error {
-        NotReady::SetupRequired => auth_error(
+        NotReady::SetupRequired => (
             StatusCode::SERVICE_UNAVAILABLE,
             "setup_required",
             "Gateway setup has not been completed",
         ),
-        NotReady::Database(_) => auth_error(
+        NotReady::Database(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
             "database_unavailable",
             "Failed to verify the API key",
         ),
     })?;
-    resolve_api_key(&ready, key)
-        .await
-        .map(Some)
-        .map_err(|(status, code, message)| auth_error(status, code, message))
+    resolve_api_key(&ready, key).await.map(Some)
 }
 
 pub fn routes() -> Router<AppState> {
@@ -162,7 +159,7 @@ async fn handle_responses(State(state): State<AppState>, req: Request<Body>) -> 
     let (parts, body) = req.into_parts();
     let api_key = match api_key_caller(&state, &parts.headers).await {
         Ok(api_key) => api_key,
-        Err(response) => return response,
+        Err((status, code, message)) => return auth_error(status, code, message),
     };
     let raw = match axum::body::to_bytes(body, usize::MAX).await {
         Ok(raw) => raw,
@@ -313,7 +310,7 @@ async fn handle_responses(State(state): State<AppState>, req: Request<Body>) -> 
 async fn handle_models(State(state): State<AppState>, req: Request<Body>) -> Response {
     let api_key = match api_key_caller(&state, req.headers()).await {
         Ok(api_key) => api_key,
-        Err(response) => return response,
+        Err((status, code, message)) => return auth_error(status, code, message),
     };
     let headers = codex_headers(req.headers(), api_key.is_none());
     let path = format!("{CODEX_MODELS_PATH}?client_version={DEFAULT_CODEX_CLIENT_VERSION}");
