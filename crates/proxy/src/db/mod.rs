@@ -2,6 +2,7 @@
 //! startup, exactly as the Node backend did.
 
 pub mod accounts;
+pub mod api_keys;
 pub mod assignments;
 pub mod client_sessions;
 pub mod conversations;

@@ -4,6 +4,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod accounts;
+pub mod api_keys;
 pub mod credits;
 pub mod health;
 pub mod install;
@@ -270,6 +271,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .merge(logs::routes())
         .merge(users::self_routes())
         .merge(credits::self_routes())
+        .merge(api_keys::self_routes())
         .route_layer(middleware::from_fn_with_state(state.clone(), require_user));
     let admin = Router::new()
         .merge(users::admin_routes())

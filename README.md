@@ -100,15 +100,22 @@ Codex 的两种 base URL 写法都可以：`/backend-api/*`、`/api/codex/*`，
 另支持 `WS /backend-api/codex/responses`。
 
 对外兼容的图像接口也通过同一网关暴露：`POST /v1/images/generations` 与
-`POST /v1/images/edits`（仅接受 Codex Bearer Token；`/v1/images/edits` 同时支持
+`POST /v1/images/edits`（接受 Codex Bearer Token 或 API Key；`/v1/images/edits` 同时支持
 JSON 与 OpenAI SDK 的 `multipart/form-data`，自动转成上游 Codex JSON 格式并用上游登录
 的 Codex 身份转发到 `/backend-api/codex/images/{generations,edits}`）。模型名原样透传
 （如 `gpt-image-2.6-flare`、`gpt-image-2.6-sunburst`、`gpt-image-2` 等，缺省为
 `gpt-image-2`），不限次数、不计费，调用结果与 Token 用量记入请求日志。
 
 标准 OpenAI Responses API 同样暴露在 `/v1` 下，任意 OpenAI SDK 把 `base_url` 指向
-`{gateway}/v1`、API Key 填 Codex Bearer Token 即可使用（不要求 Codex User-Agent，由该
-账号任一平台的登录服务，对上游呈现为该登录自己的系统）：
+`{gateway}/v1` 即可使用（不要求 Codex User-Agent，由该账号任一平台的登录服务，对上游
+呈现为该登录自己的系统）。SDK 的 API Key 填以下任一种：
+
+- 控制台创建的 API Key（`sk-cocodex-…`）：代表创建它的用户，准入、上游账号、周额度 /
+  Credit 与该用户的 Codex 登录完全相同；不依赖登录 Session，登出后仍有效，直到被吊销或
+  用户被禁用。数据库只存 SHA-256，明文只在创建时返回一次；请求日志的 `keyId` 记录所用
+  Key。每个用户最多 20 个有效 Key
+- Codex Bearer Token（随登录 Session 失效）
+
 
 - `POST /v1/responses`：改写成 Codex 请求后走与 `/backend-api/codex/responses` 完全
   相同的链路（准入、周额度 / Credit、计费倍率、请求日志，日志路径记为
@@ -135,7 +142,7 @@ JSON 与 OpenAI SDK 的 `multipart/form-data`，自动转成上游 Codex JSON �
    对网关会把 `codex_apps` 当成 OAuth MCP：先探测 `.well-known` 元数据再无凭证建会话）由网关
    直接返回与 chatgpt.com 相同的 451 `no_biscuit_no_service`，不转发上游——上游账号的 Connectors 不对用户开放。
    这会让对应 MCP 连接失败；安装脚本通过关闭内置 Apps 消除这类请求
-2. 校验 Codex token 与 Session、用户状态
+2. 校验 Codex token 与 Session（`/v1` 的 API Key 只校验 Key 未吊销）、用户状态
 3. 找到管理员分配给用户的 ChatGPT 账号（按 `account_id`），未分配返回 403
 4. 选该账号在此平台的登录（没有时用 `all` 登录），并换上该平台的真实 Codex User-Agent
 5. Responses 先使用个人周额度；额度耗尽后使用未过期的美元 Credit，余额不足返回 429
@@ -242,6 +249,8 @@ $0.04 / credit 折算；订阅额度 Fast 模式按 2.5 倍计费，缓存写入
 
 - 所有用户：`GET /api/my-usage`、`GET /api/request-logs`、`GET /api/request-logs/hourly`
   （普通用户只能看到自己的数据）
+- 自己的 `/v1` API Key：`GET /api/api-keys`（只返回 `hint`）、`POST /api/api-keys`
+  （`{"name"}`，201，明文在 `key.secret`，仅此一次）、`DELETE /api/api-keys/:id`（吊销）
 - 管理员：
   - 用户：`GET|POST /api/users`、`POST /api/user-invitations`、
     `PUT /api/users/:id/{upstream,username,password}`、`POST /api/users/:id/{enable,disable}`

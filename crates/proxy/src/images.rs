@@ -82,6 +82,8 @@ async fn handle_edits(State(state): State<AppState>, req: Request<Body>) -> Resp
 struct AuthenticatedImageCaller {
     ready: Arc<Ready>,
     owner: String,
+    /// The `/v1` API key the caller used, if not a Codex token.
+    api_key_id: Option<String>,
     row: Account,
     identity_platform: String,
 }
@@ -122,38 +124,42 @@ async fn authenticate_codex_caller(
         }
     })?;
 
-    let claims = ready
-        .sessions
-        .jwt()
-        .verify_access_token(token)
-        .map_err(|error| {
-            let message = match error {
-                JwtError::Expired => "Access token has expired",
-                JwtError::Invalid => "Invalid access token",
-            };
-            (StatusCode::UNAUTHORIZED, "invalid_token", message)
-        })?;
+    let (owner, api_key_id) = if crate::db::api_keys::is_api_key(token) {
+        let caller = crate::responses_api::resolve_api_key(&ready, token).await?;
+        (caller.owner, Some(caller.key_id))
+    } else {
+        let claims = ready
+            .sessions
+            .jwt()
+            .verify_access_token(token)
+            .map_err(|error| {
+                let message = match error {
+                    JwtError::Expired => "Access token has expired",
+                    JwtError::Invalid => "Invalid access token",
+                };
+                (StatusCode::UNAUTHORIZED, "invalid_token", message)
+            })?;
 
-    match ready.sessions.is_session_live(&claims.session_id).await {
-        Ok(true) => {}
-        Ok(false) => {
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                "invalid_token",
-                "Access token has been revoked",
-            ));
+        match ready.sessions.is_session_live(&claims.session_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err((
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_token",
+                    "Access token has been revoked",
+                ));
+            }
+            Err(error) => {
+                warn!(%request_id, %error, "session lookup failed");
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "database_unavailable",
+                    "Failed to verify access token",
+                ));
+            }
         }
-        Err(error) => {
-            warn!(%request_id, %error, "session lookup failed");
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "database_unavailable",
-                "Failed to verify access token",
-            ));
-        }
-    }
-
-    let owner = claims.openai_auth.chatgpt_account_id;
+        (claims.openai_auth.chatgpt_account_id, None)
+    };
     match ready.verify_owner(&owner).await {
         Ok(OwnerStatus::Active(_)) => {}
         Ok(OwnerStatus::Unknown) => {
@@ -251,6 +257,7 @@ async fn authenticate_codex_caller(
     Ok(AuthenticatedImageCaller {
         ready,
         owner,
+        api_key_id,
         row,
         identity_platform,
     })
@@ -386,6 +393,7 @@ async fn handle_image_request(
                 ImageLogRecord {
                     request_id,
                     owner: caller.owner,
+                    api_key_id: caller.api_key_id,
                     path: endpoint.public_path().to_string(),
                     requested_model,
                     used_model: None,
@@ -414,6 +422,7 @@ async fn handle_image_request(
                 ImageLogRecord {
                     request_id,
                     owner: caller.owner,
+                    api_key_id: caller.api_key_id,
                     path: endpoint.public_path().to_string(),
                     requested_model,
                     used_model: None,
@@ -453,6 +462,7 @@ async fn handle_image_request(
         return stream_sse_image_response(
             caller.ready,
             caller.owner,
+            caller.api_key_id,
             request_id,
             endpoint.public_path().to_string(),
             requested_model,
@@ -475,6 +485,7 @@ async fn handle_image_request(
                 ImageLogRecord {
                     request_id,
                     owner: caller.owner,
+                    api_key_id: caller.api_key_id,
                     path: endpoint.public_path().to_string(),
                     requested_model,
                     used_model: header_model,
@@ -513,6 +524,7 @@ async fn handle_image_request(
         ImageLogRecord {
             request_id,
             owner: caller.owner,
+            api_key_id: caller.api_key_id,
             path: endpoint.public_path().to_string(),
             requested_model,
             used_model,
@@ -651,6 +663,7 @@ fn extract_error_fields(
 struct ImageLogRecord {
     request_id: String,
     owner: String,
+    api_key_id: Option<String>,
     path: String,
     requested_model: Option<String>,
     used_model: Option<String>,
@@ -686,7 +699,7 @@ async fn enqueue_image_log(ready: &Ready, record: ImageLogRecord) {
         settlement_id: uuid::Uuid::new_v4().to_string(),
         intent_id: Some(record.request_id),
         owner_user_id: Some(record.owner),
-        api_key_id: None,
+        api_key_id: record.api_key_id,
         is_final: Some(record.is_final),
         stream_end_reason: record.stream_end_reason,
         path: record.path,
@@ -781,6 +794,7 @@ impl SseImageState {
 struct SseFinishGuard {
     ready: Arc<Ready>,
     owner: String,
+    api_key_id: Option<String>,
     request_id: String,
     path: String,
     requested_model: Option<String>,
@@ -830,6 +844,7 @@ impl Drop for SseFinishGuard {
         let record = ImageLogRecord {
             request_id: self.request_id.clone(),
             owner: self.owner.clone(),
+            api_key_id: self.api_key_id.clone(),
             path: self.path.clone(),
             requested_model: self.requested_model.clone(),
             used_model,
@@ -855,6 +870,7 @@ impl Drop for SseFinishGuard {
 fn stream_sse_image_response(
     ready: Arc<Ready>,
     owner: String,
+    api_key_id: Option<String>,
     request_id: String,
     path: String,
     requested_model: Option<String>,
@@ -869,6 +885,7 @@ fn stream_sse_image_response(
     let guard = Arc::new(SseFinishGuard {
         ready,
         owner,
+        api_key_id,
         request_id,
         path,
         requested_model,

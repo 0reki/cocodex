@@ -183,6 +183,22 @@ async fn image_api_auth_boundaries() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 4. Unknown API key -> 401.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/images/generations")
+                .header("authorization", "Bearer sk-cocodex-unknown")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"prompt":"hi"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
@@ -375,6 +391,37 @@ async fn image_generations_and_edits_impersonate_codex_and_log_without_billing()
             .await
             .unwrap();
     assert_eq!(quota_rows, 0);
+
+    // 4. An API key works here too and is recorded on the log.
+    let Ok((key, secret)) = cocodex_proxy::db::api_keys::create(&db.pool, &user, "ci").await else {
+        panic!("could not create an API key");
+    };
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/images/generations")
+                .header("authorization", format!("Bearer {secret}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"prompt":"a keyed fox"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        upstream.captured.lock().unwrap()[2].headers["authorization"],
+        "Bearer up-token"
+    );
+    ready.settlements.flush_now().await.unwrap();
+    let page = cocodex_proxy::db::logs::list(&db.pool, Some(&user), 10, "", &LogFilters::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.items.len(), 3);
+    assert_eq!(page.items[0]["keyId"], key.id.as_str());
+    assert!(page.items[1]["keyId"].is_null());
 }
 
 #[tokio::test]

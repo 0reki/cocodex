@@ -20,7 +20,8 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::header::{
-    ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue, USER_AGENT,
+    ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue,
+    USER_AGENT,
 };
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::response::Response;
@@ -28,9 +29,13 @@ use axum::routing::{get, post};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
+use tracing::warn;
 
 use crate::AppState;
+use crate::auth::routes::gateway_email_for;
+use crate::db;
 use crate::interceptor::custom::auth_error;
+use crate::runtime::{NotReady, Ready};
 use crate::upstream::identity::{
     CLI_ORIGINATOR, DEFAULT_CODEX_CLIENT_VERSION, os_profile, user_agent_for_platform,
 };
@@ -62,8 +67,90 @@ const ENCRYPTED_REASONING: &str = "reasoning.encrypted_content";
 /// serves it with any login of the user's account instead of requiring a
 /// Codex User-Agent. Only set by this module: a client cannot add request
 /// extensions.
-#[derive(Clone, Copy, Debug)]
-pub struct OpenAiCompatRequest;
+#[derive(Clone, Debug, Default)]
+pub struct OpenAiCompatRequest {
+    /// Set when the caller authenticated with an API key rather than a
+    /// Codex token: the interceptor admits its owner without a token.
+    pub api_key: Option<ApiKeyCaller>,
+}
+
+/// The owner of a live `/v1` API key.
+#[derive(Clone, Debug)]
+pub struct ApiKeyCaller {
+    pub key_id: String,
+    /// The portal user id, which a Codex token names as its account.
+    pub owner: String,
+    /// The email the owner's Codex login carries.
+    pub email: String,
+}
+
+/// The caller's bearer credential, if any.
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            value
+                .strip_prefix("Bearer ")
+                .or_else(|| value.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+}
+
+/// Checks an API key; the error is `(status, code, message)`.
+pub(crate) async fn resolve_api_key(
+    ready: &Ready,
+    key: &str,
+) -> Result<ApiKeyCaller, (StatusCode, &'static str, &'static str)> {
+    match db::api_keys::authenticate(&ready.db, key).await {
+        Ok(Some(owner)) => Ok(ApiKeyCaller {
+            key_id: owner.key_id,
+            email: gateway_email_for(&owner.username),
+            owner: owner.owner_user_id,
+        }),
+        Ok(None) => Err((
+            StatusCode::UNAUTHORIZED,
+            "invalid_api_key",
+            "Incorrect API key provided",
+        )),
+        Err(error) => {
+            warn!(%error, "API key lookup failed");
+            Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "database_unavailable",
+                "Failed to verify the API key",
+            ))
+        }
+    }
+}
+
+/// An API key the caller presents, checked; `None` for any other (Codex)
+/// credential, which the interceptor checks as it does for Codex.
+async fn api_key_caller(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<ApiKeyCaller>, Response> {
+    let Some(key) = bearer(headers).filter(|token| db::api_keys::is_api_key(token)) else {
+        return Ok(None);
+    };
+    let ready = state.runtime.ready().await.map_err(|error| match error {
+        NotReady::SetupRequired => auth_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "setup_required",
+            "Gateway setup has not been completed",
+        ),
+        NotReady::Database(_) => auth_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "database_unavailable",
+            "Failed to verify the API key",
+        ),
+    })?;
+    resolve_api_key(&ready, key)
+        .await
+        .map(Some)
+        .map_err(|(status, code, message)| auth_error(status, code, message))
+}
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -73,6 +160,10 @@ pub fn routes() -> Router<AppState> {
 
 async fn handle_responses(State(state): State<AppState>, req: Request<Body>) -> Response {
     let (parts, body) = req.into_parts();
+    let api_key = match api_key_caller(&state, &parts.headers).await {
+        Ok(api_key) => api_key,
+        Err(response) => return response,
+    };
     let raw = match axum::body::to_bytes(body, usize::MAX).await {
         Ok(raw) => raw,
         Err(_) => {
@@ -108,7 +199,7 @@ async fn handle_responses(State(state): State<AppState>, req: Request<Body>) -> 
         return auth_error(StatusCode::BAD_REQUEST, "unsupported_parameter", &message);
     }
 
-    let mut headers = codex_headers(&parts.headers);
+    let mut headers = codex_headers(&parts.headers, api_key.is_none());
     headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     let session = request
@@ -136,16 +227,26 @@ async fn handle_responses(State(state): State<AppState>, req: Request<Body>) -> 
         }
     };
 
-    let response = forward(&state, Method::POST, CODEX_RESPONSES_PATH, headers, body).await;
+    let response = forward(
+        &state,
+        Method::POST,
+        CODEX_RESPONSES_PATH,
+        headers,
+        body,
+        api_key,
+    )
+    .await;
     let status = response.status();
     let (mut parts, body) = response.into_parts();
     strip_codex_headers(&mut parts.headers);
-    let is_sse = parts
+    // A successful turn is an event stream, which upstream does not always
+    // label as one; only a JSON answer is something else.
+    let is_json = parts
         .headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.contains("text/event-stream"));
-    if !status.is_success() || !is_sse {
+        .is_some_and(|value| value.contains("json"));
+    if !status.is_success() || is_json {
         return error_or_passthrough(status, parts.headers, body).await;
     }
 
@@ -178,6 +279,13 @@ async fn handle_responses(State(state): State<AppState>, req: Request<Body>) -> 
             },
         );
         parts.headers.remove(CONTENT_LENGTH);
+        parts.headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream; charset=utf-8"),
+        );
+        parts
+            .headers
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         return Response::from_parts(parts, Body::from_stream(filtered));
     }
 
@@ -203,9 +311,13 @@ async fn handle_responses(State(state): State<AppState>, req: Request<Body>) -> 
 }
 
 async fn handle_models(State(state): State<AppState>, req: Request<Body>) -> Response {
-    let headers = codex_headers(req.headers());
+    let api_key = match api_key_caller(&state, req.headers()).await {
+        Ok(api_key) => api_key,
+        Err(response) => return response,
+    };
+    let headers = codex_headers(req.headers(), api_key.is_none());
     let path = format!("{CODEX_MODELS_PATH}?client_version={DEFAULT_CODEX_CLIENT_VERSION}");
-    let response = forward(&state, Method::GET, &path, headers, Vec::new()).await;
+    let response = forward(&state, Method::GET, &path, headers, Vec::new(), api_key).await;
     let status = response.status();
     let (mut parts, body) = response.into_parts();
     strip_codex_headers(&mut parts.headers);
@@ -240,6 +352,7 @@ async fn forward(
     path_and_query: &str,
     headers: HeaderMap,
     body: Vec<u8>,
+    api_key: Option<ApiKeyCaller>,
 ) -> Response {
     let mut req = Request::new(Body::from(body));
     *req.method_mut() = method;
@@ -254,16 +367,17 @@ async fn forward(
         }
     };
     *req.headers_mut() = headers;
-    req.extensions_mut().insert(OpenAiCompatRequest);
+    req.extensions_mut().insert(OpenAiCompatRequest { api_key });
     state.forwarder.handle_request(None, req).await
 }
 
-/// The headers a Codex CLI sends, with the caller's gateway token. Only the
-/// credentials come from the caller; the forwarder then presents the
-/// upstream login's own version, machine and account in them.
-fn codex_headers(client: &HeaderMap) -> HeaderMap {
+/// The headers a Codex CLI sends, with the caller's gateway token (an API
+/// key, already checked, goes no further). Only the credentials come from
+/// the caller; the forwarder then presents the upstream login's own
+/// version, machine and account in them.
+fn codex_headers(client: &HeaderMap, with_token: bool) -> HeaderMap {
     let mut headers = HeaderMap::new();
-    if let Some(auth) = client.get(AUTHORIZATION) {
+    if with_token && let Some(auth) = client.get(AUTHORIZATION) {
         headers.insert(AUTHORIZATION, auth.clone());
     }
     let version = DEFAULT_CODEX_CLIENT_VERSION;
@@ -632,7 +746,7 @@ fn failure(status: StatusCode, error: &Value) -> Value {
     })
 }
 
-/// Drops the Codex-only events (`codex.rate_limits`,
+/// Drops the Codex-only events (`codex.rate_limits`, `response.metadata`,
 /// `codex.response.metadata`) from a Responses stream: they describe the
 /// upstream login, and API clients do not expect them.
 #[derive(Default)]
@@ -663,15 +777,21 @@ impl SseFilter {
     }
 }
 
+/// Events of the Codex protocol: `codex.*`, and `response.metadata`, which
+/// carries the upstream turn state.
+fn is_codex_event(kind: &str) -> bool {
+    kind.starts_with("codex.") || kind == "response.metadata"
+}
+
 fn keep_block(block: &[u8]) -> bool {
-    if find(block, b"codex.").is_none() {
+    if find(block, b"codex.").is_none() && find(block, b"response.metadata").is_none() {
         return true;
     }
     let text = String::from_utf8_lossy(block);
     let mut data = Vec::new();
     for line in text.lines() {
         if let Some(name) = line.strip_prefix("event:")
-            && name.trim().starts_with("codex.")
+            && is_codex_event(name.trim())
         {
             return false;
         }
@@ -682,7 +802,7 @@ fn keep_block(block: &[u8]) -> bool {
     let kind = serde_json::from_str::<Value>(&data.join("\n"))
         .ok()
         .and_then(|value| value.get("type")?.as_str().map(str::to_string));
-    !kind.is_some_and(|kind| kind.starts_with("codex."))
+    !kind.is_some_and(|kind| is_codex_event(&kind))
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -796,6 +916,7 @@ mod tests {
     const STREAM: &str = concat!(
         "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
         "event: codex.rate_limits\ndata: {\"type\":\"codex.rate_limits\",\"rate_limits\":{}}\n\n",
+        "event: response.metadata\ndata: {\"type\":\"response.metadata\",\"headers\":{}}\n\n",
         "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello\"}]}}\n\n",
         "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"summary\":[]}}\n\n",
         "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n",
@@ -840,6 +961,7 @@ mod tests {
         out.extend(filter.finish());
         let out = String::from_utf8(out).unwrap();
         assert!(!out.contains("codex."));
+        assert!(!out.contains("response.metadata"));
         assert_eq!(out.matches("\n\n").count(), 4);
         assert!(out.starts_with("event: response.created\n"));
         assert!(out.ends_with("}}}\n\n"));

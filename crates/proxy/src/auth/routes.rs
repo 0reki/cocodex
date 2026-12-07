@@ -132,7 +132,12 @@ async fn portal_user(ready: &Ready, headers: &HeaderMap) -> Result<PortalUser, R
 }
 
 fn gateway_email(user: &PortalUser) -> String {
-    format!("{}@openai.com", user.username)
+    gateway_email_for(&user.username)
+}
+
+/// The email a user's Codex login carries (and an API key stands for).
+pub(crate) fn gateway_email_for(username: &str) -> String {
+    format!("{username}@openai.com")
 }
 
 // POST /api/accounts/deviceauth/usercode

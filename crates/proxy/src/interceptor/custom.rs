@@ -26,6 +26,7 @@ const META_PLATFORM: &str = "platform";
 const META_OWNER: &str = "owner_user_id";
 const META_ACCOUNT: &str = "account_id";
 const META_ROW: &str = "upstream_row_id";
+const META_API_KEY: &str = "api_key_id";
 
 /// Why a request (or a WebSocket turn) is refused before reaching upstream.
 struct Rejection {
@@ -493,18 +494,25 @@ impl CustomInterceptor {
     /// `platform` is `None` for requests Codex sends without a User-Agent:
     /// they carry nothing that depends on the device, so any of the
     /// account's logins serves them.
+    ///
+    /// `api_key` is the owner of a `/v1` API key the OpenAI-compatible
+    /// endpoints already checked; it stands in for a Codex token.
     async fn admit(
         &self,
         ctx: &mut RequestContext,
         platform: Option<&str>,
+        api_key: Option<crate::responses_api::ApiKeyCaller>,
     ) -> Result<(), Rejection> {
-        let token = ctx.client_token.clone().ok_or_else(|| {
-            Rejection::new(
-                StatusCode::UNAUTHORIZED,
-                "invalid_token",
-                "Missing Authorization bearer token",
-            )
-        })?;
+        let token = match &api_key {
+            Some(_) => None,
+            None => Some(ctx.client_token.clone().ok_or_else(|| {
+                Rejection::new(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_token",
+                    "Missing Authorization bearer token",
+                )
+            })?),
+        };
         let ready = self.runtime.ready().await.map_err(|error| {
             warn!(request_id = %ctx.request_id, %error, "gateway not ready");
             match error {
@@ -520,35 +528,49 @@ impl CustomInterceptor {
                 ),
             }
         })?;
-        let claims = ready
-            .sessions
-            .jwt()
-            .verify_access_token(&token)
-            .map_err(|error| {
-                let message = match error {
-                    JwtError::Expired => "Access token has expired",
-                    JwtError::Invalid => "Invalid access token",
-                };
-                Rejection::new(StatusCode::UNAUTHORIZED, "invalid_token", message)
-            })?;
-        match ready.sessions.is_session_live(&claims.session_id).await {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err(Rejection::new(
-                    StatusCode::UNAUTHORIZED,
-                    "invalid_token",
-                    "Access token has been revoked",
-                ));
+        let claims = match (api_key, token) {
+            (Some(key), _) => {
+                ctx.metadata.insert(META_API_KEY.into(), key.key_id);
+                crate::auth::jwt::access_claims(
+                    &key.owner,
+                    &key.email,
+                    "",
+                    crate::auth::jwt::now_secs(),
+                )
             }
-            Err(error) => {
-                warn!(request_id = %ctx.request_id, %error, "session lookup failed");
-                return Err(Rejection::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "database_unavailable",
-                    "Failed to verify access token",
-                ));
+            (None, token) => {
+                let claims = ready
+                    .sessions
+                    .jwt()
+                    .verify_access_token(token.as_deref().unwrap_or_default())
+                    .map_err(|error| {
+                        let message = match error {
+                            JwtError::Expired => "Access token has expired",
+                            JwtError::Invalid => "Invalid access token",
+                        };
+                        Rejection::new(StatusCode::UNAUTHORIZED, "invalid_token", message)
+                    })?;
+                match ready.sessions.is_session_live(&claims.session_id).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(Rejection::new(
+                            StatusCode::UNAUTHORIZED,
+                            "invalid_token",
+                            "Access token has been revoked",
+                        ));
+                    }
+                    Err(error) => {
+                        warn!(request_id = %ctx.request_id, %error, "session lookup failed");
+                        return Err(Rejection::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "database_unavailable",
+                            "Failed to verify access token",
+                        ));
+                    }
+                }
+                claims
             }
-        }
+        };
 
         let owner = claims.openai_auth.chatgpt_account_id.clone();
         let client_user_id = claims.openai_auth.chatgpt_user_id.clone();
@@ -745,7 +767,7 @@ impl CustomInterceptor {
             settlement_id: settlement_id.clone(),
             intent_id: Some(ctx.request_id.clone()),
             owner_user_id: Some(owner.clone()),
-            api_key_id: None,
+            api_key_id: ctx.metadata.get(META_API_KEY).cloned(),
             is_final: Some(is_final),
             stream_end_reason: end_reason.map(str::to_string),
             path: ctx.target_path.clone(),
@@ -947,9 +969,9 @@ impl Interceptor for CustomInterceptor {
         let compat = req
             .extensions()
             .get::<crate::responses_api::OpenAiCompatRequest>()
-            .is_some();
+            .cloned();
         let platform = match detect_platform(req.headers()) {
-            _ if compat => None,
+            _ if compat.is_some() => None,
             Some(platform) => Some(platform.served_by()),
             None if !req.headers().contains_key(http::header::USER_AGENT) => None,
             None => {
@@ -972,7 +994,8 @@ impl Interceptor for CustomInterceptor {
             "CustomInterceptor: on_request hook"
         );
 
-        if let Err(rejection) = self.admit(ctx, platform).await {
+        let api_key = compat.and_then(|compat| compat.api_key);
+        if let Err(rejection) = self.admit(ctx, platform, api_key).await {
             if let Ok(mut obs) = ctx.observation.lock() {
                 obs.record_error(rejection.code, &rejection.message);
             }

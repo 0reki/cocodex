@@ -134,6 +134,56 @@ pub fn auth0_subject_for(account_id: &str) -> String {
     format!("auth0|{}", &hex::encode(digest)[..24])
 }
 
+/// The claims of a Codex access token of `account_id` in `session_id`: who
+/// the client is to the gateway. An API key stands for the same identity
+/// without a signed token.
+pub fn access_claims(account_id: &str, email: &str, session_id: &str, now: u64) -> CodexJwtClaims {
+    let account_id = gateway_account_id(account_id);
+    let chatgpt_user_id = chatgpt_user_id_for(&account_id);
+    let org_id = chatgpt_org_id_for(&account_id);
+    let name = display_name_from_email(email);
+    let session_id = session_id.to_string();
+    let chatgpt_account_user_id = format!("{chatgpt_user_id}__{account_id}");
+    let sub = auth0_subject_for(&account_id);
+    CodexJwtClaims {
+        iss: ISSUER.to_string(),
+        aud: serde_json::json!(["https://api.openai.com/v1"]),
+        sub: sub.clone(),
+        iat: now,
+        exp: now + ACCESS_TTL_SECS,
+        nbf: now,
+        jti: uuid::Uuid::new_v4().to_string(),
+        client_id: CODEX_CLIENT_ID.to_string(),
+        session_id: session_id.clone(),
+        scp: vec![
+            "openid".to_string(),
+            "profile".to_string(),
+            "email".to_string(),
+            "offline_access".to_string(),
+            "api.connectors.read".to_string(),
+            "api.connectors.invoke".to_string(),
+        ],
+        sl: true,
+        pwd_auth_time: now.saturating_mul(1000),
+        openai_auth: OpenaiAuthClaim {
+            amr: vec!["urn:openai:amr:pwd".to_string()],
+            chatgpt_account_id: account_id.clone(),
+            chatgpt_account_user_id: Some(chatgpt_account_user_id),
+            chatgpt_compute_residency: Some("no_constraint".to_string()),
+            chatgpt_plan_type: "pro".to_string(),
+            chatgpt_user_id: chatgpt_user_id.clone(),
+            localhost: false,
+            poid: Some(org_id.clone()),
+            user_id: chatgpt_user_id.clone(),
+        },
+        openai_profile: Some(OpenaiProfileClaim {
+            email: email.to_string(),
+            email_verified: true,
+            name: name.clone(),
+        }),
+    }
+}
+
 fn display_name_from_email(email: &str) -> String {
     email
         .split('@')
@@ -260,46 +310,9 @@ impl ClientJwt {
         let org_id = chatgpt_org_id_for(&account_id);
         let name = display_name_from_email(email);
         let session_id = session_id.to_string();
-        let chatgpt_account_user_id = format!("{chatgpt_user_id}__{account_id}");
         let sub = auth0_subject_for(&account_id);
 
-        let access_claims = CodexJwtClaims {
-            iss: ISSUER.to_string(),
-            aud: serde_json::json!(["https://api.openai.com/v1"]),
-            sub: sub.clone(),
-            iat: now,
-            exp: now + ACCESS_TTL_SECS,
-            nbf: now,
-            jti: uuid::Uuid::new_v4().to_string(),
-            client_id: CODEX_CLIENT_ID.to_string(),
-            session_id: session_id.clone(),
-            scp: vec![
-                "openid".to_string(),
-                "profile".to_string(),
-                "email".to_string(),
-                "offline_access".to_string(),
-                "api.connectors.read".to_string(),
-                "api.connectors.invoke".to_string(),
-            ],
-            sl: true,
-            pwd_auth_time: now.saturating_mul(1000),
-            openai_auth: OpenaiAuthClaim {
-                amr: vec!["urn:openai:amr:pwd".to_string()],
-                chatgpt_account_id: account_id.clone(),
-                chatgpt_account_user_id: Some(chatgpt_account_user_id),
-                chatgpt_compute_residency: Some("no_constraint".to_string()),
-                chatgpt_plan_type: "pro".to_string(),
-                chatgpt_user_id: chatgpt_user_id.clone(),
-                localhost: false,
-                poid: Some(org_id.clone()),
-                user_id: chatgpt_user_id.clone(),
-            },
-            openai_profile: Some(OpenaiProfileClaim {
-                email: email.to_string(),
-                email_verified: true,
-                name: name.clone(),
-            }),
-        };
+        let access_claims = access_claims(&account_id, email, &session_id, now);
 
         let access_token = encode_jwt(&self.secret, &access_claims);
         let id_claims = serde_json::json!({

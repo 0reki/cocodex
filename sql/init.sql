@@ -284,7 +284,8 @@ CREATE TABLE IF NOT EXISTS model_response_logs (
   stream_end_reason TEXT,
   path TEXT NOT NULL,
   model_id TEXT,
-  -- API keys are gone; the column only keeps history from that era.
+  -- The `/v1` API key a request used (`gateway_api_keys.id`); older rows
+  -- may name keys of the old, dropped `api_keys`.
   key_id UUID,
   owner_user_id UUID REFERENCES portal_users(id) ON DELETE SET NULL,
   service_tier TEXT,
@@ -445,3 +446,19 @@ CREATE TABLE IF NOT EXISTS feature_usage (
 );
 CREATE INDEX IF NOT EXISTS idx_feature_usage_owner_feature_time
   ON feature_usage (owner_user_id, feature, used_at DESC);
+
+-- API keys for the OpenAI-compatible `/v1` API. Not `api_keys`: that name
+-- belonged to the old keys, which this file still drops. Only the SHA-256 of
+-- a key is kept; the key itself is shown once, when it is created.
+CREATE TABLE IF NOT EXISTS gateway_api_keys (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  owner_user_id UUID NOT NULL REFERENCES portal_users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL DEFAULT '',
+  key_hash TEXT NOT NULL UNIQUE,
+  key_hint TEXT NOT NULL,
+  created_at TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
+  last_used_at TIMESTAMPTZ(6),
+  revoked_at TIMESTAMPTZ(6)
+);
+CREATE INDEX IF NOT EXISTS idx_gateway_api_keys_owner
+  ON gateway_api_keys (owner_user_id, created_at DESC);

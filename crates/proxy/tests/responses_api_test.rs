@@ -8,6 +8,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use cocodex_proxy::auth::portal::{PortalTokenKind, issue_portal_token};
 use cocodex_proxy::db::logs::LogFilters;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -22,6 +23,7 @@ struct MockUpstream {
 const SSE: &str = concat!(
     "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
     "event: codex.rate_limits\ndata: {\"type\":\"codex.rate_limits\",\"rate_limits\":{\"primary\":{\"used_percent\":12}}}\n\n",
+    "event: response.metadata\ndata: {\"type\":\"response.metadata\",\"headers\":{\"x-codex-turn-state\":\"opaque-state\"}}\n\n",
     "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Hello\"}\n\n",
     "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello\"}]}}\n\n",
     "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1000,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":100,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":1100}}}\n\n",
@@ -31,11 +33,20 @@ async fn handle_responses(State(state): State<MockUpstream>, req: Request<Body>)
     let headers = req.headers().clone();
     let bytes = req.into_body().collect().await.unwrap().to_bytes();
     let body: Value = serde_json::from_slice(&bytes).unwrap();
+    // Upstream does not always label the stream (seen in production).
+    let unlabelled = body["model"] == "gpt-6-luna";
     state
         .captured
         .lock()
         .unwrap()
         .push(("/backend-api/codex/responses".into(), headers, body));
+    if unlabelled {
+        let mut response = Response::new(Body::from(SSE));
+        response
+            .headers_mut()
+            .insert("x-codex-turn-state", "opaque-state".parse().unwrap());
+        return response;
+    }
     (
         StatusCode::OK,
         [
@@ -209,6 +220,8 @@ async fn standard_client_gets_a_billed_codex_turn() {
     assert!(text.contains("response.output_text.delta"));
     assert!(text.contains("response.completed"));
     assert!(!text.contains("codex.rate_limits"), "{text}");
+    assert!(!text.contains("response.metadata"), "{text}");
+    assert!(!text.contains("opaque-state"), "{text}");
 
     // 3. Both turns are logged and billed like Codex turns.
     // Settlement is queued once each body is dropped, from a spawned task.
@@ -283,4 +296,173 @@ async fn lists_models_in_the_api_shape() {
         "/backend-api/codex/models?client_version=0.154.0"
     );
     assert_eq!(captured[0].1["authorization"], "Bearer up-token");
+}
+
+async fn console(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    portal: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", format!("Bearer {portal}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    (status, serde_json::from_slice(&read(resp).await).unwrap())
+}
+
+#[tokio::test]
+async fn api_keys_stand_for_their_owner() {
+    common::pin_codex_version();
+    let db = common::test_db().await;
+    let (origin, upstream) = spawn_mock_upstream().await;
+    let user = db.create_user("key-owner").await;
+    db.insert_account("up@example.com", "acct-key", "linux", "up-token")
+        .await;
+    db.assign(&user, "acct-key").await;
+    let portal = issue_portal_token(
+        common::TEST_SECRET.as_bytes(),
+        &user,
+        PortalTokenKind::Access,
+    )
+    .token;
+    let (app, runtime) = cocodex_proxy::build(common::config(db.settings(), &origin), None);
+
+    // 1. Create a key in the console; only its hint is listed afterwards.
+    let (status, created) = console(
+        &app,
+        "POST",
+        "/api/api-keys",
+        &portal,
+        json!({ "name": "laptop" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let secret = created["key"]["secret"].as_str().unwrap().to_string();
+    let key_id = created["key"]["id"].as_str().unwrap().to_string();
+    assert!(secret.starts_with("sk-cocodex-"));
+    let (status, listed) = console(&app, "GET", "/api/api-keys", &portal, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["keys"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["keys"][0]["name"], "laptop");
+    assert!(!listed.to_string().contains(&secret));
+
+    // 2. The key works like the owner's Codex login, even when upstream
+    //    leaves the stream unlabelled.
+    let bearer = format!("Bearer {secret}");
+    let resp = app
+        .clone()
+        .oneshot(post_responses(
+            &bearer,
+            json!({ "model": "gpt-6-luna", "input": "hi" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-type"], "application/json");
+    let body: Value = serde_json::from_slice(&read(resp).await).unwrap();
+    assert_eq!(body["status"], "completed");
+    assert_eq!(body["output"][0]["content"][0]["text"], "Hello");
+    {
+        let captured = upstream.captured.lock().unwrap();
+        let (_, headers, _) = captured.last().unwrap();
+        assert_eq!(headers["authorization"], "Bearer up-token");
+        assert_eq!(headers["chatgpt-account-id"], "acct-key");
+    }
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models")
+                .header("authorization", &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 3. The turn is logged under the key.
+    let ready = runtime.ready().await.unwrap();
+    let mut logged = None;
+    for _ in 0..50 {
+        ready.settlements.flush_now().await.unwrap();
+        let page =
+            cocodex_proxy::db::logs::list(&db.pool, Some(&user), 10, "", &LogFilters::default())
+                .await
+                .unwrap()
+                .unwrap();
+        if let Some(item) = page.items.first() {
+            logged = Some(item.clone());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let logged = logged.expect("the turn was logged");
+    assert_eq!(logged["keyId"], key_id.as_str());
+    assert!(logged["cost"].as_f64().is_some());
+
+    // 4. Unknown and revoked keys are refused before anything goes upstream.
+    let before = upstream.captured.lock().unwrap().len();
+    let resp = app
+        .clone()
+        .oneshot(post_responses(
+            "Bearer sk-cocodex-not-a-real-key",
+            json!({ "model": "gpt-5.4", "input": "hi" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let body: Value = serde_json::from_slice(&read(resp).await).unwrap();
+    assert_eq!(body["error"]["code"], "invalid_api_key");
+    let (status, _) = console(
+        &app,
+        "DELETE",
+        &format!("/api/api-keys/{key_id}"),
+        &portal,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let resp = app
+        .clone()
+        .oneshot(post_responses(
+            &bearer,
+            json!({ "model": "gpt-5.4", "input": "hi" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(upstream.captured.lock().unwrap().len(), before);
+
+    // 5. A disabled owner's keys stop working.
+    let (_, created) = console(&app, "POST", "/api/api-keys", &portal, json!({})).await;
+    let secret = created["key"]["secret"].as_str().unwrap().to_string();
+    sqlx::query("UPDATE portal_users SET enabled = false WHERE id = $1::uuid")
+        .bind(&user)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // The owner check is cached briefly; a fresh gateway reads it now.
+    let (app, _) = cocodex_proxy::build(common::config(db.settings(), &origin), None);
+    let resp = app
+        .oneshot(post_responses(
+            &format!("Bearer {secret}"),
+            json!({ "model": "gpt-5.4", "input": "hi" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(upstream.captured.lock().unwrap().len(), before);
 }
