@@ -222,6 +222,15 @@ async fn standard_client_gets_a_billed_codex_turn() {
     assert!(!text.contains("codex.rate_limits"), "{text}");
     assert!(!text.contains("response.metadata"), "{text}");
     assert!(!text.contains("opaque-state"), "{text}");
+    {
+        // Neither named a prompt_cache_key: both got the same one, so the
+        // second can read what the first cached.
+        let captured = upstream.captured.lock().unwrap();
+        let key = captured[0].2["prompt_cache_key"].as_str().unwrap();
+        assert_eq!(captured[1].2["prompt_cache_key"], key);
+        assert_eq!(captured[0].1["session-id"], key);
+        assert_eq!(captured[1].1["session-id"], key);
+    }
 
     // 3. Both turns are logged and billed like Codex turns.
     // Settlement is queued once each body is dropped, from a spawned task.

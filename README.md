@@ -131,6 +131,11 @@ JSON 与 OpenAI SDK 的 `multipart/form-data`，自动转成上游 Codex JSON �
   `metadata`、`stream_options`；`background: true` 返回 400
 - 依赖存储的功能不可用：`previous_response_id` 交给上游处理（通常报错），
   `GET /v1/responses/{id}` 等返回 404，需要在 `input` 里带完整对话
+- 提示缓存：上游按会话（`prompt_cache_key`，网关同时作为 `session-id` 发送）路由，同一个
+  key 的请求才能读到之前的缓存。客户端带了 `prompt_cache_key` 就原样使用；没带时网关按
+  调用方、`model`、`instructions`、`tools` 和 `input` 第一项生成固定的 key，同一对话的
+  后续轮次与重复请求都会落到同一处（实测：不带 key 时 0 命中，固定 key 后第 2 次起稳定
+  命中）。缓存只匹配前缀，客户端每轮改动 prompt 开头（如注入时间戳）会让后面全部失配
 - `GET /v1/models`：读取上游 Codex 模型列表，转成 OpenAI 格式（不含隐藏模型）
 
 每个请求：

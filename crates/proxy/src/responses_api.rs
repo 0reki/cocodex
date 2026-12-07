@@ -29,6 +29,7 @@ use axum::routing::{get, post};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use tracing::warn;
 
 use crate::AppState;
@@ -199,12 +200,27 @@ async fn handle_responses(State(state): State<AppState>, req: Request<Body>) -> 
     let mut headers = codex_headers(&parts.headers, api_key.is_none());
     headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    let session = request
+    // Upstream keeps a prompt's cache where its session goes, so a turn
+    // only reads the cache of an earlier one with the same key. A client
+    // that names no key gets one derived from the start of its prompt.
+    let session = match request
         .get("prompt_cache_key")
         .and_then(Value::as_str)
         .filter(|key| !key.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    {
+        Some(key) => key.to_string(),
+        None => {
+            let scope = match &api_key {
+                Some(key) => key.key_id.clone(),
+                None => bearer(&parts.headers)
+                    .map(|token| hex::encode(Sha256::digest(token.as_bytes())))
+                    .unwrap_or_default(),
+            };
+            let key = derived_cache_key(&scope, &request);
+            request.insert("prompt_cache_key".into(), Value::String(key.clone()));
+            key
+        }
+    };
     if let Ok(value) = HeaderValue::from_str(&session) {
         headers.insert(HeaderName::from_static("session-id"), value);
     }
@@ -404,6 +420,53 @@ fn codex_headers(client: &HeaderMap, with_token: bool) -> HeaderMap {
         headers.insert(HeaderName::from_static("x-codex-turn-metadata"), value);
     }
     headers
+}
+
+/// A stable `prompt_cache_key` for a request that names none: the same for
+/// every turn of a conversation (and for repeats of one prompt) by one
+/// caller, as long as its instructions, tools and first input item stay.
+fn derived_cache_key(scope: &str, request: &Map<String, Value>) -> String {
+    let mut hash = Sha256::new();
+    for part in [
+        Value::String(scope.to_string()),
+        request.get("model").cloned().unwrap_or(Value::Null),
+        request.get("instructions").cloned().unwrap_or(Value::Null),
+        request.get("tools").cloned().unwrap_or(Value::Null),
+        request
+            .get("input")
+            .and_then(Value::as_array)
+            .and_then(|items| items.first())
+            .cloned()
+            .unwrap_or(Value::Null),
+    ] {
+        hash.update(canonical(&part).as_bytes());
+        hash.update([0]);
+    }
+    let digest = hash.finalize();
+    uuid::Builder::from_random_bytes(digest[..16].try_into().expect("16 bytes"))
+        .into_uuid()
+        .to_string()
+}
+
+/// JSON with every object's keys sorted, so that the same value hashes the
+/// same whichever order a client wrote its fields in.
+fn canonical(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            let fields: Vec<String> = entries
+                .into_iter()
+                .map(|(key, value)| format!("{}:{}", Value::String(key.clone()), canonical(value)))
+                .collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        Value::Array(items) => {
+            let items: Vec<String> = items.iter().map(canonical).collect();
+            format!("[{}]", items.join(","))
+        }
+        other => other.to_string(),
+    }
 }
 
 /// `x-codex-routing-hint`, from which the interceptor learns the requested
@@ -836,6 +899,34 @@ mod tests {
         let mut map = request.as_object().unwrap().clone();
         to_codex_request(&mut map).unwrap();
         Value::Object(map)
+    }
+
+    #[test]
+    fn a_conversation_without_a_cache_key_keeps_one() {
+        let mut first = json!({ "model": "gpt-5.4", "input": "hi" })
+            .as_object()
+            .unwrap()
+            .clone();
+        to_codex_request(&mut first).unwrap();
+        let mut next = json!({
+            "model": "gpt-5.4",
+            "input": [
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": "hello" },
+                { "role": "user", "content": "more" }
+            ]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        to_codex_request(&mut next).unwrap();
+        let key = derived_cache_key("caller", &first);
+        assert_eq!(key, derived_cache_key("caller", &next));
+        assert!(uuid::Uuid::parse_str(&key).is_ok());
+        assert_ne!(key, derived_cache_key("someone-else", &first));
+        let mut other = first.clone();
+        other.insert("instructions".into(), json!("be brief"));
+        assert_ne!(key, derived_cache_key("caller", &other));
     }
 
     #[test]
