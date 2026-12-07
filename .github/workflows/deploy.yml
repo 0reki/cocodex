@@ -1,0 +1,225 @@
+name: Release & Deploy
+
+# Manual only: nothing else (pushes, pull requests, forks) starts this
+# workflow, and only the repository owner gets past the first job's check.
+on:
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Deploy the published release to the server
+        type: boolean
+        default: true
+      frontend_ref:
+        description: Console branch, tag or commit to build
+        type: string
+        default: refactor/react-router-vite
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-deploy
+  cancel-in-progress: false
+
+env:
+  ASSET: cocodex-x86_64-unknown-linux-gnu
+  FRONTEND_ASSET: cocodex-frontend.tar.gz
+
+jobs:
+  backend:
+    name: Gateway — test and build
+    if: >-
+      github.triggering_actor == github.repository_owner &&
+      github.ref == 'refs/heads/feat/chatgpt-subscription-client-auth'
+    # The oldest supported runner, so the binary runs on older glibc too.
+    runs-on: ubuntu-22.04
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: cocodex_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d cocodex_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/cocodex_test
+      CARGO_TERM_COLOR: always
+
+    defaults:
+      run:
+        working-directory: crates/proxy
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+
+      - name: Cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            crates/proxy/target
+          key: release-${{ runner.os }}-${{ hashFiles('crates/proxy/Cargo.lock') }}
+          restore-keys: release-${{ runner.os }}-
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend
+          path: crates/proxy/target/release/cocodex
+          if-no-files-found: error
+          retention-days: 1
+
+  frontend:
+    name: Console — check and build
+    if: >-
+      github.triggering_actor == github.repository_owner &&
+      github.ref == 'refs/heads/feat/chatgpt-subscription-client-auth'
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.commit.outputs.commit }}
+    steps:
+      - name: Checkout console
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.frontend_ref }}
+          persist-credentials: false
+
+      - name: Commit
+        id: commit
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.2.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Build
+        run: pnpm build
+
+      # What the console image runs: the static build and its Node server
+      # (Node built-ins only, no node_modules).
+      - name: Package
+        run: tar -czf "$FRONTEND_ASSET" dist server.mjs
+
+      - name: Upload bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend
+          path: ${{ env.FRONTEND_ASSET }}
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: Publish release
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.publish.outputs.tag }}
+    steps:
+      - name: Download builds
+        uses: actions/download-artifact@v4
+        with:
+          path: build
+
+      - name: Publish release
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FRONTEND_COMMIT: ${{ needs.frontend.outputs.commit }}
+        run: |
+          set -euo pipefail
+          tag="build-${GITHUB_RUN_NUMBER}-${GITHUB_SHA::7}"
+          mkdir -p dist
+          cp build/backend/cocodex "dist/${ASSET}"
+          cp "build/frontend/${FRONTEND_ASSET}" "dist/${FRONTEND_ASSET}"
+          echo "$FRONTEND_COMMIT" > dist/cocodex-frontend.commit
+          (cd dist && for f in "${ASSET}" "${FRONTEND_ASSET}"; do sha256sum "$f" > "$f.sha256"; done)
+          # A re-run of the same run keeps the release it already published.
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$tag" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "$tag" \
+              --notes "Gateway binary (x86_64 Linux, glibc) built from ${GITHUB_SHA}; console built from ${FRONTEND_COMMIT}."
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    name: Deploy
+    needs: release
+    if: >-
+      inputs.deploy &&
+      github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-latest
+    # Secrets live in this environment; protect it with a required reviewer
+    # and a deployment-branch rule in the repository settings.
+    environment: production
+    steps:
+      - name: Install the release on the server
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$(mktemp -d)"
+          trap 'rm -rf "$dir"' EXIT
+          printf '%s\n' "$SSH_KEY" > "$dir/key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$dir/known_hosts"
+          # The key's forced command on the server installs the tag given
+          # here and nothing else (deploy/systemd/cocodex-deploy.sh).
+          ssh -i "$dir/key" -p "${DEPLOY_PORT:-22}" \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$dir/known_hosts" \
+            "${DEPLOY_USER}@${DEPLOY_HOST}" "$TAG"
