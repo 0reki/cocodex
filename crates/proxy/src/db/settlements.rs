@@ -30,6 +30,13 @@ pub struct Settlement {
     /// Length of the upstream turn state, when the response carried one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_state_len: Option<i64>,
+    /// Fingerprint of the prompt cache key the turn went upstream with
+    /// (see `ResponseObservation::cache_key`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_key: Option<String>,
+    /// Who named that key: `client`, or `gateway` when it derived one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_key_source: Option<String>,
     pub service_tier: Option<String>,
     pub status_code: Option<i64>,
     pub ttfb_ms: Option<i64>,
@@ -102,6 +109,8 @@ pub async fn flush(pool: &PgPool, batch: &[Settlement]) -> Result<FlushResult, s
                 "requested_model": item.requested_model,
                 "used_model": item.used_model,
                 "turn_state_len": item.turn_state_len,
+                "cache_key": item.cache_key,
+                "cache_key_source": item.cache_key_source,
                 "service_tier": item.service_tier,
                 "status_code": item.status_code,
                 "ttfb_ms": item.ttfb_ms,
@@ -134,6 +143,8 @@ pub async fn flush(pool: &PgPool, batch: &[Settlement]) -> Result<FlushResult, s
             requested_model text,
             used_model text,
             turn_state_len integer,
+            cache_key text,
+            cache_key_source text,
             service_tier text,
             status_code integer,
             ttfb_ms integer,
@@ -156,7 +167,7 @@ pub async fn flush(pool: &PgPool, batch: &[Settlement]) -> Result<FlushResult, s
           INSERT INTO model_response_logs (
             settlement_id, intent_id, owner_user_id, key_id, is_final,
             stream_end_reason, path, model_id, requested_model, used_model,
-            turn_state_len, service_tier, status_code,
+            turn_state_len, cache_key, cache_key_source, service_tier, status_code,
             ttfb_ms, ttft_ms, latency_ms, tokens_info, total_tokens, cost,
             error_code, error_message, request_time
           )
@@ -165,6 +176,7 @@ pub async fn flush(pool: &PgPool, batch: &[Settlement]) -> Result<FlushResult, s
             users.id, input.key_id, input.is_final,
             input.stream_end_reason, input.path, input.model_id,
             input.requested_model, input.used_model, input.turn_state_len,
+            input.cache_key, input.cache_key_source,
             input.service_tier,
             input.status_code, input.ttfb_ms, input.ttft_ms, input.latency_ms, input.tokens_info,
             input.total_tokens, input.cost, input.error_code, input.error_message,

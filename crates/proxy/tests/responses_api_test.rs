@@ -135,8 +135,11 @@ async fn standard_client_gets_a_billed_codex_turn() {
     let db = common::test_db().await;
     let (origin, upstream) = spawn_mock_upstream().await;
     let user = db.create_user("sdk-user").await;
-    // Only a Windows login: a non-Codex caller is served by any login.
-    db.insert_account("up@example.com", "acct-api", "windows", "up-token")
+    // A non-Codex caller is always served by the Linux login, even when
+    // the Windows one was used more recently.
+    db.insert_account("up@example.com", "acct-api", "linux", "up-token")
+        .await;
+    db.insert_account("win@example.com", "acct-api", "windows", "win-token")
         .await;
     db.assign(&user, "acct-api").await;
     let bearer = db.client_bearer(&user).await;
@@ -181,12 +184,12 @@ async fn standard_client_gets_a_billed_codex_turn() {
         );
         let ua = headers["user-agent"].to_str().unwrap();
         assert!(
-            ua.starts_with("codex-tui/0.154.0 (Windows 10.0.22631; x86_64)"),
+            ua.starts_with("codex-tui/0.154.0 (Debian 13.0.0; x86_64)"),
             "{ua}"
         );
         let meta: Value =
             serde_json::from_str(headers["x-codex-turn-metadata"].to_str().unwrap()).unwrap();
-        assert_eq!(meta["sandbox"], "windows_elevated");
+        assert_eq!(meta["sandbox"], "seccomp");
         assert!(
             meta["installation_id"]
                 .as_str()
@@ -250,6 +253,17 @@ async fn standard_client_gets_a_billed_codex_turn() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     let page = page.expect("both turns logged");
+    // The log shows which cache key each turn used, by fingerprint only.
+    let key = upstream.captured.lock().unwrap()[0].2["prompt_cache_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for item in &page.items {
+        assert_eq!(item["cacheKeySource"], "gateway");
+        assert_eq!(item["cacheKey"], page.items[0]["cacheKey"]);
+        assert_eq!(item["cacheKey"].as_str().unwrap().len(), 12);
+        assert!(!item.to_string().contains(&key));
+    }
     let fast = &page.items[1];
     assert_eq!(fast["path"], "/backend-api/codex/responses");
     assert_eq!(fast["modelId"], "gpt-5.4");
@@ -374,7 +388,7 @@ async fn api_keys_stand_for_their_owner() {
         .clone()
         .oneshot(post_responses(
             &bearer,
-            json!({ "model": "gpt-6-luna", "input": "hi" }),
+            json!({ "model": "gpt-6-luna", "input": "hi", "prompt_cache_key": "conv-42" }),
         ))
         .await
         .unwrap();
@@ -420,6 +434,12 @@ async fn api_keys_stand_for_their_owner() {
     }
     let logged = logged.expect("the turn was logged");
     assert_eq!(logged["keyId"], key_id.as_str());
+    // A key the client named is sent as is and logged as the client's.
+    assert_eq!(logged["cacheKeySource"], "client");
+    assert_eq!(
+        logged["cacheKey"],
+        cocodex_proxy::interceptor::observe::cache_key_fingerprint("conv-42")
+    );
     assert!(logged["cost"].as_f64().is_some());
 
     // 4. Unknown and revoked keys are refused before anything goes upstream.

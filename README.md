@@ -107,8 +107,9 @@ JSON 与 OpenAI SDK 的 `multipart/form-data`，自动转成上游 Codex JSON �
 `gpt-image-2`），不限次数、不计费，调用结果与 Token 用量记入请求日志。
 
 标准 OpenAI Responses API 同样暴露在 `/v1` 下，任意 OpenAI SDK 把 `base_url` 指向
-`{gateway}/v1` 即可使用（不要求 Codex User-Agent，由该账号任一平台的登录服务，对上游
-呈现为该登录自己的系统）。SDK 的 API Key 填以下任一种：
+`{gateway}/v1` 即可使用（不要求 Codex User-Agent，固定由该账号的 Linux 登录服务，没有
+Linux / `all` 登录时返回 503。上游的提示缓存跟着登录走，在不同登录之间来回切换每次都会
+重新计算；`/v1/images` 识别不出平台时同样优先用 Linux 登录）。SDK 的 API Key 填以下任一种：
 
 - 控制台创建的 API Key（`sk-cocodex-…`）：代表创建它的用户，准入、上游账号、周额度 /
   Credit 与该用户的 Codex 登录完全相同；不依赖登录 Session，登出后仍有效，直到被吊销或
@@ -135,7 +136,10 @@ JSON 与 OpenAI SDK 的 `multipart/form-data`，自动转成上游 Codex JSON �
   key 的请求才能读到之前的缓存。客户端带了 `prompt_cache_key` 就原样使用；没带时网关按
   调用方、`model`、`instructions`、`tools` 和 `input` 第一项生成固定的 key，同一对话的
   后续轮次与重复请求都会落到同一处（实测：不带 key 时 0 命中，固定 key 后第 2 次起稳定
-  命中）。缓存只匹配前缀，客户端每轮改动 prompt 开头（如注入时间戳）会让后面全部失配
+  命中）。缓存只匹配前缀，客户端每轮改动 prompt 开头（如注入时间戳）会让后面全部失配。
+  请求日志的 `cacheKey` 记录每轮所用 key 的指纹（sha256 前 12 位，不存原值），
+  `cacheKeySource` 为 `client`（客户端提供；Codex 的 HTTP 请求取 `session-id`，WebSocket
+  取每轮 `response.create` 的 `prompt_cache_key`）或 `gateway`（网关生成）
 - `GET /v1/models`：读取上游 Codex 模型列表，转成 OpenAI 格式（不含隐藏模型）
 
 每个请求：

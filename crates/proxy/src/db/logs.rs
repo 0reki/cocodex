@@ -31,6 +31,8 @@ struct LogRow {
     requested_model: Option<String>,
     used_model: Option<String>,
     turn_state_len: Option<i32>,
+    cache_key: Option<String>,
+    cache_key_source: Option<String>,
     key_id: Option<String>,
     service_tier: Option<String>,
     status_code: Option<i32>,
@@ -59,6 +61,8 @@ impl LogRow {
             "requestedModel": self.requested_model,
             "usedModel": self.used_model,
             "turnStateLen": self.turn_state_len,
+            "cacheKey": self.cache_key,
+            "cacheKeySource": self.cache_key_source,
             "keyId": self.key_id,
             "serviceTier": self.service_tier,
             "statusCode": self.status_code,
@@ -187,7 +191,8 @@ pub async fn list(
         SELECT
           logs.id, logs.intent_id, logs.is_final, logs.stream_end_reason,
           logs.path, logs.model_id, logs.requested_model, logs.used_model,
-          logs.turn_state_len, logs.key_id::text AS key_id, logs.service_tier,
+          logs.turn_state_len, logs.cache_key, logs.cache_key_source,
+          logs.key_id::text AS key_id, logs.service_tier,
           logs.status_code, logs.ttfb_ms, logs.ttft_ms, logs.latency_ms, logs.tokens_info,
           logs.total_tokens, logs.cost::float8 AS cost, logs.error_code, logs.error_message,
           logs.request_time, logs.created_at, logs.updated_at

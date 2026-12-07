@@ -73,6 +73,9 @@ pub struct OpenAiCompatRequest {
     /// Set when the caller authenticated with an API key rather than a
     /// Codex token: the interceptor admits its owner without a token.
     pub api_key: Option<ApiKeyCaller>,
+    /// The request named no `prompt_cache_key` and the gateway derived one,
+    /// which the request log records as such.
+    pub derived_cache_key: bool,
 }
 
 /// The owner of a live `/v1` API key.
@@ -203,6 +206,7 @@ async fn handle_responses(State(state): State<AppState>, req: Request<Body>) -> 
     // Upstream keeps a prompt's cache where its session goes, so a turn
     // only reads the cache of an earlier one with the same key. A client
     // that names no key gets one derived from the start of its prompt.
+    let mut derived = false;
     let session = match request
         .get("prompt_cache_key")
         .and_then(Value::as_str)
@@ -218,6 +222,7 @@ async fn handle_responses(State(state): State<AppState>, req: Request<Body>) -> 
             };
             let key = derived_cache_key(&scope, &request);
             request.insert("prompt_cache_key".into(), Value::String(key.clone()));
+            derived = true;
             key
         }
     };
@@ -246,7 +251,10 @@ async fn handle_responses(State(state): State<AppState>, req: Request<Body>) -> 
         CODEX_RESPONSES_PATH,
         headers,
         body,
-        api_key,
+        OpenAiCompatRequest {
+            api_key,
+            derived_cache_key: derived,
+        },
     )
     .await;
     let status = response.status();
@@ -330,7 +338,18 @@ async fn handle_models(State(state): State<AppState>, req: Request<Body>) -> Res
     };
     let headers = codex_headers(req.headers(), api_key.is_none());
     let path = format!("{CODEX_MODELS_PATH}?client_version={DEFAULT_CODEX_CLIENT_VERSION}");
-    let response = forward(&state, Method::GET, &path, headers, Vec::new(), api_key).await;
+    let response = forward(
+        &state,
+        Method::GET,
+        &path,
+        headers,
+        Vec::new(),
+        OpenAiCompatRequest {
+            api_key,
+            derived_cache_key: false,
+        },
+    )
+    .await;
     let status = response.status();
     let (mut parts, body) = response.into_parts();
     strip_codex_headers(&mut parts.headers);
@@ -365,7 +384,7 @@ async fn forward(
     path_and_query: &str,
     headers: HeaderMap,
     body: Vec<u8>,
-    api_key: Option<ApiKeyCaller>,
+    compat: OpenAiCompatRequest,
 ) -> Response {
     let mut req = Request::new(Body::from(body));
     *req.method_mut() = method;
@@ -380,7 +399,7 @@ async fn forward(
         }
     };
     *req.headers_mut() = headers;
-    req.extensions_mut().insert(OpenAiCompatRequest { api_key });
+    req.extensions_mut().insert(compat);
     state.forwarder.handle_request(None, req).await
 }
 

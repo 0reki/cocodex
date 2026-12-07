@@ -23,6 +23,8 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::{debug, info, warn};
 
 const META_PLATFORM: &str = "platform";
+/// The login platform that serves the OpenAI-compatible `/v1` API.
+const OPENAI_COMPAT_PLATFORM: &str = "linux";
 const META_OWNER: &str = "owner_user_id";
 const META_ACCOUNT: &str = "account_id";
 const META_ROW: &str = "upstream_row_id";
@@ -775,6 +777,8 @@ impl CustomInterceptor {
             requested_model,
             used_model,
             turn_state_len: response.turn_state_len.map(|len| len as i64),
+            cache_key: response.cache_key.clone(),
+            cache_key_source: response.cache_key_source.map(str::to_string),
             service_tier: response.service_tier().map(str::to_string),
             status_code: Some(status as i64),
             ttfb_ms: response.ttfb_ms.map(|v| v as i64),
@@ -965,13 +969,16 @@ impl Interceptor for CustomInterceptor {
 
         // A few Codex requests carry no User-Agent at all; anything else
         // must identify its OS. A request built for the OpenAI-compatible
-        // API names no machine: any login of the account serves it.
+        // API names no machine: the account's Linux login always serves it,
+        // as one login keeps upstream's prompt cache of a conversation and
+        // turns that alternate between logins lose it.
         let compat = req
             .extensions()
             .get::<crate::responses_api::OpenAiCompatRequest>()
             .cloned();
+        let compat_derived_cache_key = compat.as_ref().is_some_and(|c| c.derived_cache_key);
         let platform = match detect_platform(req.headers()) {
-            _ if compat.is_some() => None,
+            _ if compat.is_some() => Some(OPENAI_COMPAT_PLATFORM),
             Some(platform) => Some(platform.served_by()),
             None if !req.headers().contains_key(http::header::USER_AGENT) => None,
             None => {
@@ -1026,6 +1033,19 @@ impl Interceptor for CustomInterceptor {
             && let Ok(mut obs) = ctx.observation.lock()
         {
             obs.set_requested_model(&model);
+        }
+        if let Some(session) = req
+            .headers()
+            .get("session-id")
+            .and_then(|value| value.to_str().ok())
+            && let Ok(mut obs) = ctx.observation.lock()
+        {
+            let source = if compat_derived_cache_key {
+                "gateway"
+            } else {
+                "client"
+            };
+            obs.set_cache_key(session, source);
         }
 
         Ok(RequestAction::Forward(req))

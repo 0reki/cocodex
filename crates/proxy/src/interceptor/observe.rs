@@ -78,6 +78,13 @@ pub struct ResponseObservation {
     /// Length of the opaque `x-codex-turn-state` carried by the upstream
     /// `response.metadata` event, when present.
     pub turn_state_len: Option<usize>,
+    /// Fingerprint of the prompt cache key the turn went upstream with: the
+    /// `response.create` frame's `prompt_cache_key` on a WebSocket turn, or
+    /// the request's `session-id` on HTTP (Codex sends its cache key there
+    /// too, and `/v1` sends the key it used).
+    pub cache_key: Option<String>,
+    /// `client`, or `gateway` when the gateway derived the key.
+    pub cache_key_source: Option<&'static str>,
     pub usage: Option<ResponseUsage>,
     pub ttfb_ms: Option<u64>,
     /// Time to the first generated token: the first output item or delta
@@ -110,6 +117,8 @@ impl ResponseObservation {
             requested_service_tier: None,
             upstream_service_tier: None,
             turn_state_len: None,
+            cache_key: None,
+            cache_key_source: None,
             usage: None,
             ttfb_ms: None,
             ttft_ms: None,
@@ -196,8 +205,28 @@ impl RequestObservation {
                 .map(str::trim)
                 .filter(|tier| !tier.is_empty());
             self.current.requested_service_tier = tier.map(str::to_string);
+            if let Some(key) = value
+                .get("prompt_cache_key")
+                .or_else(|| {
+                    value
+                        .get("response")
+                        .and_then(|r| r.get("prompt_cache_key"))
+                })
+                .and_then(Value::as_str)
+            {
+                self.set_cache_key(key, "client");
+            }
         }
         Some(value)
+    }
+
+    /// Records the prompt cache key of the turn, by fingerprint.
+    pub fn set_cache_key(&mut self, key: &str, source: &'static str) {
+        let key = key.trim();
+        if self.current.cache_key.is_none() && !key.is_empty() {
+            self.current.cache_key = Some(cache_key_fingerprint(key));
+            self.current.cache_key_source = Some(source);
+        }
     }
 
     /// Seeds the requested model of an HTTP response, whose request body the
@@ -447,6 +476,13 @@ fn looks_like_sse(chunk: &[u8]) -> bool {
         || rest.starts_with(b"id:")
 }
 
+/// What the logs show of a prompt cache key: enough to tell turns with the
+/// same key from turns with another, not the key itself.
+pub fn cache_key_fingerprint(key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(&Sha256::digest(key.as_bytes())[..6])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -656,6 +692,28 @@ event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{
         assert!(all[0].ttft_ms.is_some());
         // The assistant's model, not a system message's.
         assert_eq!(all[0].completed_model.as_deref(), Some("gpt-5-6-thinking"));
+    }
+
+    #[test]
+    fn records_each_websocket_turns_cache_key() {
+        let mut obs = RequestObservation {
+            websocket: true,
+            ..Default::default()
+        };
+        for key in ["thread-a", "thread-b"] {
+            obs.ingest_client_text(&format!(
+                r#"{{"type":"response.create","model":"gpt-5.4","prompt_cache_key":"{key}"}}"#
+            ));
+            obs.ingest_text(
+                r#"{"type":"response.completed","response":{"usage":{"input_tokens":1,"output_tokens":1}}}"#,
+            );
+        }
+        let all = obs.take_all();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].cache_key, Some(cache_key_fingerprint("thread-a")));
+        assert_eq!(all[1].cache_key, Some(cache_key_fingerprint("thread-b")));
+        assert_eq!(all[1].cache_key_source, Some("client"));
+        assert_ne!(all[0].cache_key, all[1].cache_key);
     }
 
     #[test]

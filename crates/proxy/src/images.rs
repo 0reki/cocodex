@@ -201,43 +201,31 @@ async fn authenticate_codex_caller(
         }
     };
 
-    let detected_platform = detect_platform(headers).map(|p| p.served_by());
-    let row = match detected_platform {
-        Some(platform) => match ready.accounts.resolve(&account_id, platform).await {
-            Ok(Some(row)) => Some(row),
-            Ok(None) => ready
-                .accounts
-                .resolve_any(&account_id)
-                .await
-                .map_err(|error| {
-                    warn!(%request_id, %error, "upstream account lookup failed");
-                    (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "database_unavailable",
-                        "Failed to resolve upstream account",
-                    )
-                })?,
-            Err(error) => {
-                warn!(%request_id, %error, "upstream account lookup failed");
-                return Err((
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "database_unavailable",
-                    "Failed to resolve upstream account",
-                ));
-            }
-        },
+    // Like `/v1/responses`, a caller that is no Codex client is served by
+    // the Linux login, so its requests do not alternate between logins.
+    let platform = detect_platform(headers)
+        .map(|p| p.served_by())
+        .unwrap_or("linux");
+    let lookup_failed = |error: sqlx::Error| {
+        warn!(%request_id, %error, "upstream account lookup failed");
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "database_unavailable",
+            "Failed to resolve upstream account",
+        )
+    };
+    let row = match ready
+        .accounts
+        .resolve(&account_id, platform)
+        .await
+        .map_err(lookup_failed)?
+    {
+        Some(row) => Some(row),
         None => ready
             .accounts
             .resolve_any(&account_id)
             .await
-            .map_err(|error| {
-                warn!(%request_id, %error, "upstream account lookup failed");
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "database_unavailable",
-                    "Failed to resolve upstream account",
-                )
-            })?,
+            .map_err(lookup_failed)?,
     };
 
     let Some(row) = row else {
@@ -248,10 +236,9 @@ async fn authenticate_codex_caller(
         ));
     };
 
-    let identity_platform = match (row.platform(), detected_platform) {
-        ("all", Some(platform)) => platform.to_string(),
-        ("all", None) => "linux".to_string(),
-        (row_platform, _) => platform_family(row_platform).to_string(),
+    let identity_platform = match row.platform() {
+        "all" => platform.to_string(),
+        row_platform => platform_family(row_platform).to_string(),
     };
 
     Ok(AuthenticatedImageCaller {
@@ -707,6 +694,8 @@ async fn enqueue_image_log(ready: &Ready, record: ImageLogRecord) {
         requested_model: record.requested_model,
         used_model: record.used_model,
         turn_state_len: None,
+        cache_key: None,
+        cache_key_source: None,
         service_tier: None,
         status_code: Some(record.status_code as i64),
         ttfb_ms: record.ttfb_ms,

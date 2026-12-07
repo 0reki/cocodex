@@ -310,6 +310,15 @@ ALTER TABLE model_response_logs
   ADD COLUMN IF NOT EXISTS used_model TEXT;
 ALTER TABLE model_response_logs
   ADD COLUMN IF NOT EXISTS turn_state_len INTEGER;
+-- The prompt cache key a turn went upstream with, as a short fingerprint
+-- (never the key itself), and who named it: `client`, or `gateway` when the
+-- gateway derived one for a `/v1` request that named none. Upstream keeps a
+-- prompt's cache with this key, so a turn that misses the cache can be told
+-- apart from one whose key changed.
+ALTER TABLE model_response_logs
+  ADD COLUMN IF NOT EXISTS cache_key TEXT;
+ALTER TABLE model_response_logs
+  ADD COLUMN IF NOT EXISTS cache_key_source TEXT;
 -- Time to the first generated token (not the first byte); with `latency_ms`
 -- and the output tokens it gives the generation speed.
 ALTER TABLE model_response_logs
