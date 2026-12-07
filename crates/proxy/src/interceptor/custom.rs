@@ -942,8 +942,14 @@ impl Interceptor for CustomInterceptor {
         }
 
         // A few Codex requests carry no User-Agent at all; anything else
-        // must identify its OS.
+        // must identify its OS. A request built for the OpenAI-compatible
+        // API names no machine: any login of the account serves it.
+        let compat = req
+            .extensions()
+            .get::<crate::responses_api::OpenAiCompatRequest>()
+            .is_some();
         let platform = match detect_platform(req.headers()) {
+            _ if compat => None,
             Some(platform) => Some(platform.served_by()),
             None if !req.headers().contains_key(http::header::USER_AGENT) => None,
             None => {

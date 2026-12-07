@@ -164,11 +164,24 @@ async fn test_unknown_paths_are_not_found() {
         common::config(common::offline_settings(), "https://chatgpt.com"),
         None,
     );
-    for uri in ["/nothing-here", "/v1", "/v1/responses"] {
+    // `/v1` is not a Codex base URL: only the OpenAI-compatible endpoints
+    // are served there (stored responses do not exist).
+    for uri in [
+        "/nothing-here",
+        "/v1",
+        "/v1/responses/resp_1",
+        "/v1/chat/completions",
+    ] {
         let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
     }
+    let request = Request::builder()
+        .uri("/v1/responses")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
 }
 
 #[tokio::test]

@@ -106,6 +106,26 @@ JSON 与 OpenAI SDK 的 `multipart/form-data`，自动转成上游 Codex JSON �
 （如 `gpt-image-2.6-flare`、`gpt-image-2.6-sunburst`、`gpt-image-2` 等，缺省为
 `gpt-image-2`），不限次数、不计费，调用结果与 Token 用量记入请求日志。
 
+标准 OpenAI Responses API 同样暴露在 `/v1` 下，任意 OpenAI SDK 把 `base_url` 指向
+`{gateway}/v1`、API Key 填 Codex Bearer Token 即可使用（不要求 Codex User-Agent，由该
+账号任一平台的登录服务，对上游呈现为该登录自己的系统）：
+
+- `POST /v1/responses`：改写成 Codex 请求后走与 `/backend-api/codex/responses` 完全
+  相同的链路（准入、周额度 / Credit、计费倍率、请求日志，日志路径记为
+  `/backend-api/codex/responses`）。`stream: true` 原样转发事件流，去掉 `codex.*`
+  事件；`stream: false`（OpenAI 默认）读完事件流后返回最终的 response 对象，失败按
+  OpenAI 错误格式返回（限流类 429）
+- 上游只接受流式且不存储：请求一律改为 `stream: true`、`store: false`，缺省补
+  `instructions: ""`、`tools: []`，`include` 补 `reasoning.encrypted_content`；
+  `input` 为字符串或 `content` 为字符串时展开成标准 message；回传的输出项去掉 `id`，
+  没有 `encrypted_content` 的 reasoning 项丢弃
+- 上游不接受的参数直接丢弃：`temperature`、`top_p`、`top_logprobs`、
+  `max_output_tokens`、`max_tool_calls`、`truncation`、`user`、`safety_identifier`、
+  `metadata`、`stream_options`；`background: true` 返回 400
+- 依赖存储的功能不可用：`previous_response_id` 交给上游处理（通常报错），
+  `GET /v1/responses/{id}` 等返回 404，需要在 `input` 里带完整对话
+- `GET /v1/models`：读取上游 Codex 模型列表，转成 OpenAI 格式（不含隐藏模型）
+
 每个请求：
 
 1. 按 User-Agent 识别客户端系统（windows / linux / darwin），识别不出拒绝；macOS

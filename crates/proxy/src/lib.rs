@@ -11,6 +11,7 @@ pub mod forwarder;
 pub mod images;
 pub mod interceptor;
 pub mod quota;
+pub mod responses_api;
 pub mod runtime;
 pub mod upstream;
 pub mod websocket;
@@ -120,6 +121,7 @@ pub fn build(
         .merge(auth::routes::create_auth_router())
         .merge(api::router(state.clone()))
         .merge(images::routes())
+        .merge(responses_api::routes())
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)
