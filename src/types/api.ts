@@ -101,6 +101,26 @@ export type OpenAIAccountsResponse = {
   totalPages: number;
 };
 
+// A key for the OpenAI-compatible /v1 API. Only its hint is ever listed;
+// the key itself comes back once, as `secret`, when it is created.
+export type ApiKey = {
+  id: string;
+  name: string;
+  hint: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+};
+
+export type ApiKeysResponse = {
+  ok: true;
+  keys: ApiKey[];
+};
+
+export type CreatedApiKeyResponse = {
+  ok: true;
+  key: ApiKey & { secret: string };
+};
+
 export type RequestLog = {
   id: string;
   intentId: string | null;
