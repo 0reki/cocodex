@@ -131,6 +131,11 @@ export type RequestLog = {
   requestedModel: string | null;
   usedModel: string | null;
   turnStateLen: number | null;
+  // Fingerprint of the prompt cache key the turn went upstream with (never
+  // the key itself): turns with the same one can share upstream's cache.
+  cacheKey: string | null;
+  // Who named the key: the client, or the gateway when it derived one.
+  cacheKeySource: "client" | "gateway" | null;
   keyId: string | null;
   serviceTier: string | null;
   statusCode: number | null;

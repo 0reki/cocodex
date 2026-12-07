@@ -191,6 +191,26 @@ function sourceLabel(path: string) {
     : "Codex";
 }
 
+function CacheKey({ log }: { log: RequestLog }) {
+  if (!log.cacheKey) return <span className="text-muted-foreground">未带</span>;
+  return (
+    <Tooltip
+      content={
+        log.cacheKeySource === "gateway" ? "客户端未带，网关生成" : "客户端提供"
+      }
+    >
+      <span className="inline-flex items-center gap-1 whitespace-nowrap">
+        <code className="rounded bg-muted px-1 py-0.5 text-[11px]">
+          {log.cacheKey}
+        </code>
+        {log.cacheKeySource === "gateway" ? (
+          <span className="text-muted-foreground">网关</span>
+        ) : null}
+      </span>
+    </Tooltip>
+  );
+}
+
 function formatTurnStateLen(value: number | null) {
   return value === null ? "—" : value.toLocaleString();
 }
@@ -290,6 +310,9 @@ function LogDetails({ log }: { log: RequestLog }) {
       ) : null}
       <DetailField label="输入 Tokens">{tokens.input}</DetailField>
       <DetailField label="缓存输入 Tokens">{tokens.cachedInput}</DetailField>
+      <DetailField label="缓存 Key">
+        <CacheKey log={log} />
+      </DetailField>
       <DetailField label="输出 Tokens">{tokens.output}</DetailField>
       <DetailField label="总 Tokens">{tokens.total}</DetailField>
     </div>
@@ -438,6 +461,7 @@ export function LogsPage() {
                   <TableHead className="px-3 py-2">
                     输入 / 缓存 / 输出
                   </TableHead>
+                  <TableHead className="px-3 py-2">缓存 Key</TableHead>
                   <TableHead className="px-3 py-2">费用</TableHead>
                   <TableHead className="px-3 py-2">上游状态</TableHead>
                   <TableHead className="px-3 py-2">操作</TableHead>
@@ -478,6 +502,9 @@ export function LogsPage() {
                           {tokens.output}
                         </TableCell>
                         <TableCell className="px-3 py-2 text-xs">
+                          <CacheKey log={log} />
+                        </TableCell>
+                        <TableCell className="px-3 py-2 text-xs">
                           {formatCost(log.cost)}
                         </TableCell>
                         <TableCell className="px-3 py-2 text-xs">
@@ -501,7 +528,7 @@ export function LogsPage() {
                   })
                 ) : (
                   <TableRow>
-                    <TableCell colSpan={10} className="p-0">
+                    <TableCell colSpan={11} className="p-0">
                       <EmptyState className="min-h-32" />
                     </TableCell>
                   </TableRow>
