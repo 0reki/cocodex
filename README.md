@@ -203,12 +203,12 @@ Credit 按到期时间从早到晚扣减，以请求获准时的有效期为准�
 计算，`service_tier: "priority"`（Fast）对 GPT-6.2 Sol / Astra 按 2 倍，其他
 GPT-6 系列、GPT-5.6 系列、GPT-5.5 按 2.5 倍，GPT-5.4 按 2 倍计费。
 `service_tier: "ultrafast"` 对 GPT-6.2 Sol / Astra 按 6 倍、GPT-6 Astra 按 8 倍，
-其他模型沿用 Fast 倍率。倍率按订阅内额度计算。只有 Responses 的标准 Token 计费并计入上游额度；Responses 中
+其他模型沿用 Fast 倍率（GPT-6.3 Astra 没有 Ultrafast 档，按 Fast 的 2 倍）。倍率按订阅内额度计算。只有 Responses 的标准 Token 计费并计入上游额度；Responses 中
 图片工具的用量（`image_generation`）只记录不计费，`/v1/images/{generations,edits}`
 只记日志不扣费也不计入额度，Codex 内部透传的 Images、Search 等不计费。
 
-Credit 使用独立的速度倍率（2026-11-23 核对[官方价目表](https://learn.chatgpt.com/docs/pricing#speed-multipliers)）：
-GPT-6.2 Sol / Astra、GPT-6.1 Sol / Terra、GPT-6 Astra / Sol / Luna 的 Fast 为 2 倍；
+Credit 使用独立的速度倍率（2026-12-12 核对[官方价目表](https://learn.chatgpt.com/docs/pricing#speed-multipliers)）：
+GPT-6.3 Astra、GPT-6.2 Sol / Astra、GPT-6.1 Sol / Terra、GPT-6 Astra / Sol / Luna 的 Fast 为 2 倍；
 GPT-6 Astra 和 GPT-6.1 Sol 的 Ultrafast 为 6 倍（两者订阅内为 8 倍）。
 GPT-6.2 Sol / Astra 的 Credit Ultrafast 至 2027-02-28（太平洋时间）为 3 倍，
 2027-03-01 00:00 Pacific（08:00 UTC）起自动恢复 6 倍。基础美元价格沿用下表及
@@ -216,14 +216,15 @@ GPT-6.2 Sol / Astra 的 Credit Ultrafast 至 2027-02-28（太平洋时间）为 
 
 | 计费项 | Input | Cached input | Output |
 | --- | ---: | ---: | ---: |
+| GPT-6.3 Astra | $8 | $0.4 | $40 |
 | GPT-6.2 Astra | $8 | $0.4 | $40 |
 | GPT-6.2 Sol | $2 | $0.1 | $10 |
 | GPT-6 Astra | $10 | $1 | $50 |
 | GPT-6 Sol | $2 | $0.2 | $10 |
 | GPT-6.1 Terra | $1 | $0.05 | $5 |
 | GPT-6 Luna | $0.1 | $0.01 | $0.5 |
-| GPT-5.6 Sol | $4 | $0.4 | $20 |
-| Daybreak Blue | $4 | $0.4 | $20 |
+| GPT-5.6 Sol | $5 | $0.5 | $30 |
+| Daybreak Blue | $5 | $0.5 | $30 |
 | Daybreak Red | $12.5 | $1.25 | $75 |
 | GPT-5.6 Terra | $2 | $0.2 | $12 |
 | GPT-5.6 Luna | $0.2 | $0.02 | $1.2 |
@@ -239,6 +240,12 @@ GPT-6.2 的 Standard 价格按[官方订阅积分价目表](https://learn.chatgp
 Astra 为 200 / 10 / 1000 credits，以项目现有的 $0.04 / credit 折算。
 订阅内额度 Fast 为 2 倍、Ultrafast 为 6 倍；购买 credits 的 Ultrafast 限时 3 倍优惠
 不用于本项目的订阅额度计量。模型 slug 为 `gpt-6.2-sol`、`gpt-6.2-astra`，也支持带日期的快照 slug。
+
+GPT-6.3 Astra（`gpt-6.3-astra`，Codex 0.177 起可选）按同一价目表（2026-12-12 核对）为
+200 / 10 / 1000 credits，与 GPT-6.2 Astra 相同；Fast 订阅内与 Credit 均为 2 倍，没有 Ultrafast 档。
+该模型的 `minimal_client_version` 为 0.177.0，`/v1/models` 与 `/v1/responses` 以内置的
+Codex 版本号请求上游，因此默认版本已升到 0.177.3。GPT-5.6 Sol 的购买 credits 优惠已结束，
+价目表恢复为 125 / 12.5 / 750 credits，Daybreak Blue 沿用其价格，两者已同步更新。
 
 GPT-6.1 Terra 的 Standard 价格按同一价目表
 每百万 Token 的输入 25、缓存输入 1.25、输出 125 credits，以项目现有的
@@ -276,7 +283,20 @@ $0.04 / credit 折算；订阅额度 Fast 模式按 2.5 倍计费，缓存写入
 
 `CODEX_CLIENT_VERSION=auto`（默认）在后台查询 GitHub 最新稳定版（最多每 6 小时一次，
 ETag 条件请求，失败至少 1 小时后重试，从不阻塞请求），首次查询完成前使用
-`0.167.0`；也可填写具体版本号固定。`CODEX_GITHUB_TOKEN` 可选，只发给 GitHub。
+`0.177.3`；也可填写具体版本号固定。`CODEX_GITHUB_TOKEN` 可选，只发给 GitHub。
+
+2026-12-12 按源码比对 `rust-v0.167.0` → `rust-v0.177.3`（最新稳定版）：
+
+| 0.177 变化 | 网关处理 |
+| --- | --- |
+| 新模型 `gpt-6.3-astra`（`minimal_client_version` 0.177.0） | 已加计价与速度倍率；默认上报版本升到 0.177.3 |
+| `POST /wham/statsig/bootstrap`（`/api/codex/statsig/bootstrap`）上报 `stable_id`（安装 ID）、版本与系统 | 与其他上报一样改写为上游登录对应的安装 ID、版本和系统；`/api/codex/statsig` 映射到 wham；该功能目前默认关闭（`statsig_gates`） |
+| Dot 对话：账号级的 `/messaging/rooms/*`（`tui_dots`，默认关闭） | 无用户归属可校验，同远程控制一样返回 403 |
+| `codex git-credential` 与托管站点仓库 `/backend-api/codex/sites/git/*` | 助手只给 chatgpt.com 源发凭证，经网关不会生效；站点仓库属上游登录，返回 403 |
+| `{base}/ps/plugins/signing-keys` 插件签名公钥 | 公开数据，照常转发；安装脚本仍关闭 `apps` |
+| 新请求头 `x-codex-exclude-stream-fields`、握手响应头 `x-codex-websocket-max-message-bytes` | 原样转发；网关的用量统计不依赖被省略的 `sequence_number` 与 `reasoning` 的 `added` 事件密文 |
+| 远程控制 / agent identity 注册 `auth.openai.com/api/accounts/v1/agent/register` | 直连 auth.openai.com，不经网关；`/wham/remote/control` 仍拦截 |
+| UA 格式、ChatGPT 登录 / 刷新 / 设备码流程 | 与 0.167 无实质差异 |
 
 2026-11-09 核对上游源码：`main` 为 `ffdf2daddb`，最新稳定版 tag 为 `rust-v0.167.0`。
 本地 `codex/` 从原有的 `b1e72963c3`（2026-09-29）更新到该 main；该目录不纳入本网关的 Git。

@@ -150,6 +150,7 @@ fn is_wham_subpath(subpath: &str) -> bool {
         || subpath.starts_with("analytics")
         || subpath.starts_with("agent-identities")
         || subpath.starts_with("environments")
+        || subpath.starts_with("statsig")
 }
 
 /// Action to take after inspecting an incoming request.

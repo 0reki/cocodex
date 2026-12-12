@@ -640,6 +640,14 @@ async fn payments_are_never_relayed() {
         ("GET", "/wham/remote/control/server"),
         ("GET", "/wham/remote/control/environments/env-1/clients"),
         ("POST", "/api/codex/remote/control/server/enroll"),
+        // Codex 0.177: account-scoped Dot rooms and hosted site repositories.
+        ("GET", "/backend-api/messaging/rooms/room-1/messages"),
+        ("POST", "/backend-api/messaging/rooms/room-1/live"),
+        (
+            "GET",
+            "/backend-api/codex/sites/git/site.git/info/refs?service=git-upload-pack",
+        ),
+        ("POST", "/api/codex/sites/git/site.git/git-receive-pack"),
     ] {
         let request = Request::builder()
             .uri(uri)

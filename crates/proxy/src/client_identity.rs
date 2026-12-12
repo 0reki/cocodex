@@ -169,6 +169,23 @@ pub fn rewrite_analytics_events(body: &mut Value, identity: &PresentedIdentity<'
     changed
 }
 
+/// Rewrites the machine a Statsig bootstrap request (`/wham/statsig/bootstrap`,
+/// Codex 0.177+) describes: Codex sends its installation id as `stable_id`
+/// with its version and OS, which the upstream login's installation, the
+/// presented version and the presented OS replace.
+pub fn rewrite_statsig_bootstrap(body: &mut Value, identity: &PresentedIdentity<'_>) -> bool {
+    let Some(context) = body.as_object_mut() else {
+        return false;
+    };
+    let os = os_profile(identity.platform);
+    // `app_version` is always the Codex package's own version.
+    let mut changed = replace_string(context, "stable_id", identity.installation_id);
+    changed |= replace_string(context, "app_version", identity.version);
+    changed |= replace_string(context, "system_name", os.runtime_os);
+    changed |= replace_string(context, "system_version", os.runtime_os_version);
+    changed
+}
+
 /// Rewrites the client version in the ChatGPT MCP `initialize` handshake.
 pub fn rewrite_mcp_initialize(body: &mut Value, version: &str) -> bool {
     if body.get("method").and_then(Value::as_str) != Some("initialize") {
@@ -289,6 +306,8 @@ fn rewrite_json_body(value: &mut Value, ctx: &RequestContext) -> bool {
     };
     if path.ends_with("/analytics-events/events") {
         rewrite_analytics_events(value, &identity)
+    } else if path.ends_with("/statsig/bootstrap") {
+        rewrite_statsig_bootstrap(value, &identity)
     } else {
         rewrite_responses_body(value, &identity)
     }
@@ -845,6 +864,31 @@ mod tests {
     }
 
     #[test]
+    fn statsig_bootstrap_describes_the_presented_machine() {
+        let mut body = json!({
+            "target_app": "PUBLIC-EVERYTHING-LEAKS-codex-cli",
+            "stable_id": "client-install",
+            "app_version": "0.177.3",
+            "locale": "zh-CN",
+            "system_name": "macos",
+            "system_version": "15.5.0",
+            "window_type": "tui",
+            "brand_name": "codex"
+        });
+        assert!(rewrite_statsig_bootstrap(&mut body, &identity()));
+        let os = os_profile(identity().platform);
+        assert_eq!(body["stable_id"], identity().installation_id);
+        assert_eq!(body["app_version"], identity().version);
+        assert_eq!(body["system_name"], os.runtime_os);
+        assert_eq!(body["system_version"], os.runtime_os_version);
+        // What says nothing about the machine stays.
+        assert_eq!(body["target_app"], "PUBLIC-EVERYTHING-LEAKS-codex-cli");
+        assert_eq!(body["window_type"], "tui");
+        assert_eq!(body["locale"], "zh-CN");
+        assert!(!rewrite_statsig_bootstrap(&mut body, &identity()));
+    }
+
+    #[test]
     fn turn_metadata_keeps_the_client_fields_and_replaces_identity() {
         let raw = json!({
             "installation_id": "client-install",
@@ -1033,6 +1077,31 @@ mod tests {
         params["runtime"]["codex_rs_version"] = json!("0.156.0");
         // The routed login is Linux: the presented machine is the gateway's.
         params["runtime"]["runtime_os_version"] = json!("13.0.0");
+        assert_eq!(rewritten, expected);
+    }
+
+    #[test]
+    fn statsig_bootstrap_is_rewritten_on_its_routed_path() {
+        let body = json!({
+            "target_app": "codex-cli",
+            "stable_id": "client-install",
+            "app_version": "0.177.3",
+            "system_name": "macos",
+            "system_version": "15.5.0",
+            "window_type": "tui",
+            "brand_name": "codex"
+        });
+        let rewritten = rewrite_request_body(
+            &routed("/backend-api/wham/statsig/bootstrap"),
+            &json_headers(None),
+            Bytes::from(serde_json::to_vec(&body).unwrap()),
+        );
+        let rewritten: Value = serde_json::from_slice(&rewritten).unwrap();
+        let mut expected = body.clone();
+        expected["stable_id"] = json!(INSTALL);
+        expected["app_version"] = json!("0.156.0");
+        expected["system_name"] = json!("linux");
+        expected["system_version"] = json!("13.0.0");
         assert_eq!(rewritten, expected);
     }
 

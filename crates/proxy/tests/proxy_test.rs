@@ -140,6 +140,10 @@ async fn test_path_normalization() {
         "/backend-api/wham/usage"
     );
     assert_eq!(
+        normalize_upstream_path("/api/codex/statsig/bootstrap"),
+        "/backend-api/wham/statsig/bootstrap"
+    );
+    assert_eq!(
         normalize_upstream_path("/api/codex/tasks/list"),
         "/backend-api/wham/tasks/list"
     );

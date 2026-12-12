@@ -11,6 +11,7 @@ use super::usd::Usd;
 
 fn default_prices() -> Vec<Value> {
     vec![
+        json!({ "slug": "gpt-6.3-astra", "input_price_per_million": "8", "cached_input_price_per_million": "0.4", "output_price_per_million": "40" }),
         json!({ "slug": "gpt-6.2-astra", "input_price_per_million": "8", "cached_input_price_per_million": "0.4", "output_price_per_million": "40" }),
         json!({ "slug": "gpt-6.2-sol", "input_price_per_million": "2", "cached_input_price_per_million": "0.1", "output_price_per_million": "10" }),
         json!({ "slug": "gpt-6-astra", "input_price_per_million": "10", "cached_input_price_per_million": "1", "output_price_per_million": "50" }),
@@ -18,8 +19,8 @@ fn default_prices() -> Vec<Value> {
         json!({ "slug": "gpt-6.1-sol", "input_price_per_million": "2", "cached_input_price_per_million": "0.1", "output_price_per_million": "10" }),
         json!({ "slug": "gpt-6.1-terra", "input_price_per_million": "1", "cached_input_price_per_million": "0.05", "output_price_per_million": "5" }),
         json!({ "slug": "gpt-6-luna", "input_price_per_million": "0.1", "cached_input_price_per_million": "0.01", "output_price_per_million": "0.5" }),
-        json!({ "slug": "gpt-5.6-sol", "input_price_per_million": "4", "cached_input_price_per_million": "0.4", "output_price_per_million": "20" }),
-        json!({ "slug": "daybreak_blue", "input_price_per_million": "4", "cached_input_price_per_million": "0.4", "output_price_per_million": "20" }),
+        json!({ "slug": "gpt-5.6-sol", "input_price_per_million": "5", "cached_input_price_per_million": "0.5", "output_price_per_million": "30" }),
+        json!({ "slug": "daybreak_blue", "input_price_per_million": "5", "cached_input_price_per_million": "0.5", "output_price_per_million": "30" }),
         json!({ "slug": "daybreak_red", "input_price_per_million": "12.5", "cached_input_price_per_million": "1.25", "output_price_per_million": "75" }),
         json!({ "slug": "gpt-5.6-terra", "input_price_per_million": "2", "cached_input_price_per_million": "0.2", "output_price_per_million": "12" }),
         json!({ "slug": "gpt-5.6-luna", "input_price_per_million": "0.2", "cached_input_price_per_million": "0.02", "output_price_per_million": "1.2" }),
@@ -242,8 +243,9 @@ const ULTRAFAST_MODELS: [&str; 2] = ["gpt-6-astra", "gpt-6.1-sol"];
 
 /// Priority ("fast") processing is billed at a model-specific multiple, and
 /// `ultrafast` at 6x on GPT-6.2 or 8x on earlier supported models (elsewhere,
-/// as fast). Rates follow included subscription usage: GPT-6.2 Fast is 2x,
-/// while earlier GPT-6 models use 2.5x. Purchased-credit promotions do not apply.
+/// as fast). Rates follow included subscription usage: GPT-6.3 and GPT-6.2
+/// Fast are 2x, while earlier GPT-6 models use 2.5x. GPT-6.3 Astra offers no
+/// Ultrafast, so it is billed as Fast. Purchased-credit promotions do not apply.
 pub fn apply_service_tier(
     cost: Option<Usd>,
     service_tier: Option<&str>,
@@ -257,7 +259,9 @@ pub fn apply_service_tier(
     let model = model
         .map(|m| base_model_id(m.trim()).to_lowercase())
         .unwrap_or_default();
-    let (numerator, denominator) = if matches!(model.as_str(), "gpt-6.2-astra" | "gpt-6.2-sol") {
+    let (numerator, denominator) = if model == "gpt-6.3-astra" {
+        (2, 1)
+    } else if matches!(model.as_str(), "gpt-6.2-astra" | "gpt-6.2-sol") {
         (
             if tier.as_deref() == Some("ultrafast") {
                 6
@@ -284,7 +288,7 @@ pub fn apply_service_tier(
     Some(Usd::divide(cost.0 * numerator, denominator))
 }
 
-/// Purchased-credit / PAYG speed rates, checked 2026-11-23 against
+/// Purchased-credit / PAYG speed rates, checked 2026-12-12 against
 /// https://learn.chatgpt.com/docs/pricing#speed-multipliers . The GPT-6.2
 /// promotion ends at midnight March 1, 2027 Pacific (UTC-8).
 pub fn apply_credit_service_tier(
@@ -307,8 +311,8 @@ pub fn apply_credit_service_tier(
         }
         ("gpt-6-astra" | "gpt-6.1-sol", "ultrafast") => 6,
         (
-            "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.1-sol" | "gpt-6.1-terra" | "gpt-6-astra"
-            | "gpt-6-sol" | "gpt-6-luna",
+            "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.1-sol" | "gpt-6.1-terra"
+            | "gpt-6-astra" | "gpt-6-sol" | "gpt-6-luna",
             "priority" | "ultrafast",
         ) => 2,
         _ => return apply_service_tier(cost, service_tier, Some(&model)),
@@ -330,6 +334,7 @@ mod tests {
             .with_timezone(&chrono::Utc);
         let one = Usd::parse("1");
         for (model, fast, ultra) in [
+            ("gpt-6.3-astra", "2", "2"),
             ("gpt-6.2-sol", "2", "3"),
             ("gpt-6.2-astra", "2", "3"),
             ("gpt-6-astra", "2", "6"),
@@ -394,6 +399,7 @@ mod tests {
         // OpenAI's rate card, in credits per 1M tokens (input, cached input,
         // output); a credit is $0.04.
         let card = [
+            ("gpt-6.3-astra", 200.0, 10.0, 1000.0),
             ("gpt-6.2-astra", 200.0, 10.0, 1000.0),
             ("gpt-6.2-sol", 50.0, 2.5, 250.0),
             ("gpt-6-astra", 250.0, 25.0, 1250.0),
@@ -401,8 +407,8 @@ mod tests {
             ("gpt-6.1-terra", 25.0, 1.25, 125.0),
             ("gpt-6-sol", 50.0, 5.0, 250.0),
             ("gpt-6-luna", 2.5, 0.25, 12.5),
-            ("gpt-5.6-sol", 100.0, 10.0, 500.0),
-            ("daybreak_blue", 100.0, 10.0, 500.0),
+            ("gpt-5.6-sol", 125.0, 12.5, 750.0),
+            ("daybreak_blue", 125.0, 12.5, 750.0),
             ("daybreak_red", 312.5, 31.25, 1875.0),
             ("gpt-5.6-terra", 50.0, 5.0, 300.0),
             ("gpt-5.6-luna", 5.0, 0.5, 30.0),
@@ -448,6 +454,9 @@ mod tests {
         assert_eq!(tiered("ultrafast", "gpt-6-astra"), "8.00000000");
         assert_eq!(tiered("ultrafast", "gpt-6-astra-2026-09-29"), "8.00000000");
         assert_eq!(tiered("ultrafast", "gpt-6.1-sol"), "8.00000000");
+        // GPT-6.3 Astra: Fast is 2x and there is no Ultrafast tier.
+        assert_eq!(tiered("priority", "gpt-6.3-astra"), "2.00000000");
+        assert_eq!(tiered("ultrafast", "gpt-6.3-astra"), "2.00000000");
         for slug in ["gpt-6-luna", "gpt-rosalind-research"] {
             assert!(
                 pricing

@@ -889,15 +889,20 @@ fn upstream_token_identity(row: &crate::db::accounts::Account) -> UpstreamIdenti
 /// payments and automatic top-up, and registering the client's machine as
 /// an executor of the login (`/flora/cca/executor`), which would let anyone
 /// else using that login send work to it. The newer remote-control enroll,
-/// pairing and environment APIs have the same shared-account boundary.
+/// pairing and environment APIs have the same shared-account boundary, as
+/// do Codex 0.177's account-scoped Dot messaging rooms and the login's hosted
+/// site repositories (`codex git-credential`): neither has a per-user owner
+/// the gateway could check, the way it scopes conversations and projects.
 fn is_blocked_path(path: &str) -> bool {
-    const BLOCKED: [&str; 5] = [
+    const BLOCKED: [&str; 7] = [
         "/backend-api/payments",
         "/backend-api/subscriptions/auto_top_up",
         "/backend-api/flora/cca/executor",
         "/backend-api/wham/remote/control",
         // The /api/codex alias normalizes to this path.
         "/backend-api/codex/remote/control",
+        "/backend-api/messaging",
+        "/backend-api/codex/sites/git",
     ];
     let path = path.trim_end_matches('/');
     BLOCKED.iter().any(|prefix| {
